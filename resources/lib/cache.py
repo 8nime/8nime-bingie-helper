@@ -86,8 +86,14 @@ class ApiCache:
     def _refresh_dir(self):
         return os.path.join(CACHE_DIR, "refresh")
 
-    def queue_refresh(self, query, variables, hook=None):
-        """Ask the boot service to re-fetch this query. One file per query (deduplicated)."""
+    def has_entry(self, query, variables=None):
+        """True when ANY copy (fresh or stale) of this query is cached -- a stat, no parsing."""
+        key = self._key(query, variables)
+        return key in self._memory or os.path.exists(self._path(key))
+
+    def queue_refresh(self, query, variables, hook=None, prewarm=False):
+        """Ask the boot service to re-fetch this query. One file per query (deduplicated).
+        prewarm=True marks a first fetch of something never cached (not a change to announce)."""
         try:
             key = self._key(query, variables)
             folder = self._refresh_dir()
@@ -97,7 +103,7 @@ class ApiCache:
                 return False
             tmp = "%s.tmp.%d" % (path, os.getpid())
             with open(tmp, "w", encoding="utf-8") as handle:
-                handle.write(json.dumps({"q": query, "v": variables or {}, "hook": hook}))
+                handle.write(json.dumps({"q": query, "v": variables or {}, "hook": hook, "prewarm": bool(prewarm)}))
             os.replace(tmp, path)
             return True
         except Exception as exc:

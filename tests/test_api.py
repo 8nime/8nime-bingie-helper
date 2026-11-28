@@ -546,13 +546,13 @@ class TestPlanningEntryId:
         client._list_entries.assert_not_called()
 
 
-class TestWatchlistLive:
-    def test_watchlist_fetches_planning_live(self, client):
-        # My List must be live: the PLANNING fetch bypasses the API cache so a
-        # just-added favourite shows on navigation.
+class TestWatchlistCached:
+    def test_watchlist_uses_the_user_state_cache(self, client):
+        # Local-first favourites are merged in locally and the sync drops the cache when AniList
+        # has caught up, so My List no longer needs a live fetch on every load.
         client._list_entries = MagicMock(return_value=[])
         client.watchlist()
-        assert client._list_entries.call_args.kwargs.get("use_cache") is False
+        assert client._list_entries.call_args.kwargs.get("use_cache") is True
 
 
 class TestListState:
@@ -828,3 +828,20 @@ class TestNextUp:
         items = client.next_up()
         assert [m["idMal"] for m in items].count(5) == 1  # deduped by mal_id
         assert items[0]["_progress"] == 3  # progress tier wins
+
+
+class TestPrewarmDetails:
+    def test_queues_only_uncached_titles(self, client, monkeypatch):
+        from resources.lib import api
+        queued = []
+        client.has_token = MagicMock(return_value=False)
+        monkeypatch.setattr(api._CACHE, "has_entry", lambda q, v=None: v["idMal"] == 1)
+        monkeypatch.setattr(api._CACHE, "queue_refresh", lambda q, v, hook=None, prewarm=False: queued.append((v["idMal"], prewarm)))
+        client.prewarm_details([{"idMal": 1}, {"idMal": 2}, {"id": 3}])
+        assert queued == [(2, True)]
+
+    def test_prewarm_job_does_not_announce_a_change(self, client, monkeypatch):
+        from resources.lib import api
+        monkeypatch.setattr(client, "_post", lambda *a, **k: {"Media": {"id": 1}})
+        monkeypatch.setattr(api._CACHE, "get_stale_entry", lambda q, v=None: None)
+        assert client.refresh_job({"q": "query { x }", "v": {}, "prewarm": True}) is False

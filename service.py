@@ -17,6 +17,7 @@ from resources.lib.api import AniListClient, clear_user_state_caches, take_refre
 from resources.lib.window_state import bump_widget_reload
 
 _RESYNC_INTERVAL = 3600  # re-pull the AniList list hourly while Kodi runs
+_REFRESH_BUSY_TICK = 0.8  # while the queue still has work (e.g. detail prewarm after Home loads)
 _REFRESH_TICK = 1.5      # seconds between background cache refreshes (one query per tick)
 
 
@@ -69,9 +70,10 @@ def main():
     sync_now()  # once, as soon as Kodi opens
     client = None
     dirty = False
+    busy = False
     next_sync = time.time() + _RESYNC_INTERVAL
     while not monitor.abortRequested():
-        if monitor.waitForAbort(_REFRESH_TICK):
+        if monitor.waitForAbort(_REFRESH_BUSY_TICK if busy else _REFRESH_TICK):
             break
         if time.time() >= next_sync:
             sync_now()
@@ -79,6 +81,7 @@ def main():
         client = client or AniListClient()   # one long-lived client: warm session, no imports
         process_one_favorite(client)          # local-first favourites -> AniList, one job per tick
         changed = process_one_refresh(client)
+        busy = changed is not None
         if changed is None:
             if dirty:                         # queue drained and something really changed
                 bump_widget_reload()

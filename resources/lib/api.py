@@ -530,7 +530,23 @@ def _seed_lean_media(media, mal):
 
 
 _annotate_tmdb_ids._swr_hook = "tmdb"
-_REFRESH_HOOKS = {"tmdb": _annotate_tmdb_ids}
+
+
+def _seed_media_entry(result):
+    """Detail-query hook for background fetches: move the viewer's list entry out of the media
+    and into the MediaList cache slot, exactly as get_media does for a foreground fetch."""
+    try:
+        viewer = _CACHE.get(VIEWER_QUERY) or {}
+        uid = (viewer.get("Viewer") or {}).get("id")
+        m = (result or {}).get("Media") or {}
+        entry = m.pop("mediaListEntry", None)
+        if uid and m.get("id"):
+            _CACHE.set(PROGRESS_QUERY, {"userId": uid, "mediaId": int(m["id"])}, {"MediaList": entry})
+    except Exception:
+        pass
+
+
+_REFRESH_HOOKS = {"tmdb": _annotate_tmdb_ids, "media_entry": _seed_media_entry}
 
 
 def take_refresh_jobs(limit=1):
@@ -1053,10 +1069,10 @@ class AniListClient:
         return items
 
     def watchlist(self, page=1, per_page=50):
-        # My List must reflect a favourite added moments earlier -> always fetch the
-        # PLANNING list live (the 1-hour API cache otherwise re-serves the pre-add
-        # collection on navigation). Kodi disc-cache is already off for this route.
-        entries = self._list_entries("PLANNING", ["UPDATED_TIME_DESC"], use_cache=False)
+        # Served from the (1h, user-state) cache: our own adds/removals are applied locally just
+        # below, and the background sync drops this cache once AniList has caught up, so a live
+        # fetch (2-4 s on a Shield, every time) is no longer needed to see them.
+        entries = self._list_entries("PLANNING", ["UPDATED_TIME_DESC"], use_cache=True)
         # Local-first: titles favourited locally but not yet synced appear first; titles
         # un-favourited locally disappear, until the background queue has caught AniList up.
         overrides = favorites.favorite_overrides()
@@ -1152,7 +1168,27 @@ class AniListClient:
         old = _CACHE.get_stale_entry(query, variables)
         data = self._post(query, variables, force_refresh=True,
                           on_fresh=_REFRESH_HOOKS.get(job.get("hook")))
+        if job.get("prewarm"):
+            return False          # first fill of a never-seen entry: nothing on screen changed
         return data is not None and (old is None or data != old[0])
+
+    def prewarm_details(self, media_list, limit=8):
+        """Queue the heavy detail record of the first `limit` titles of a row for the boot service
+        (one warm connection, one per tick), so opening / hovering them is a cache hit instead of
+        a 2-4 s cold request on a slow device. Costs a stat per title; never touches the network."""
+        try:
+            viewer = _CACHE.get(VIEWER_QUERY) if self.has_token() else None
+            uid = ((viewer or {}).get("Viewer") or {}).get("id")
+            query = MEDIA_DETAIL_QUERY_WITH_ENTRY if uid else MEDIA_DETAIL_QUERY
+            for media in (media_list or [])[:limit]:
+                mal = media.get("idMal")
+                if not mal or int(mal) in _MEDIA_CACHE:
+                    continue
+                variables = {"type": "ANIME", "idMal": int(mal)}
+                if not _CACHE.has_entry(query, variables):
+                    _CACHE.queue_refresh(query, variables, hook="media_entry" if uid else None, prewarm=True)
+        except Exception:
+            pass                  # purely an optimisation
 
     def _seed_entry(self, media_id, entry):
         """Write the viewer's list entry for a media straight into the MediaList cache

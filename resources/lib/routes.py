@@ -266,6 +266,7 @@ class RouteHandler:
         with perf.phase("fetch"):              # cache read (or network) + JSON parse
             media, has_next = self._fetch_media(variables, trending, view_size, view_page, exclude)
 
+        self.client.prewarm_details(media)
         with perf.phase("build"):              # Python + per-item xbmcgui ListItem calls
             items = build_items(media)
         # &pager=true: the skin grid has no Next-Page folder (a folder click would open a
