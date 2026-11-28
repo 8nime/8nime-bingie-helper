@@ -8,7 +8,7 @@ import xbmcaddon
 
 from resources.lib.auth import get_anilist_token, has_anilist_token
 from resources.lib import resume, progress as progress_store
-from resources.lib import perf
+from resources.lib import favorites, perf
 from resources.lib.cache import ApiCache, get_api_cache
 from resources.lib.constants import ANILIST_API
 
@@ -1057,18 +1057,27 @@ class AniListClient:
         # PLANNING list live (the 1-hour API cache otherwise re-serves the pre-add
         # collection on navigation). Kodi disc-cache is already off for this route.
         entries = self._list_entries("PLANNING", ["UPDATED_TIME_DESC"], use_cache=False)
-        if not entries:
+        # Local-first: titles favourited locally but not yet synced appear first; titles
+        # un-favourited locally disappear, until the background queue has caught AniList up.
+        overrides = favorites.favorite_overrides()
+        server = [e["media"] for e in entries if e.get("media")]
+        server_ids = {int(m.get("id") or 0) for m in server}
+        kept = [m for m in server if overrides.get(int(m.get("id") or 0)) is not False]
+        add_ids = [i for i, want in overrides.items() if want and i not in server_ids]
+        extra = []
+        if add_ids:
+            got = self.get_media_many(add_ids)
+            extra = [got[i] for i in add_ids if i in got]
+        all_media = extra + kept
+        if not all_media:
             return [], False
         start = (page - 1) * per_page
-        chunk = entries[start : start + per_page]
-        media = [e.get("media") for e in chunk if e.get("media")]
-        has_next = start + per_page < len(entries)
-        return media, has_next
+        return all_media[start : start + per_page], start + per_page < len(all_media)
 
     def has_token(self):
         return has_anilist_token()
 
-    def _planning_entry_id(self, media_id):
+    def _planning_entry_id(self, media_id, fresh=False):
         """The user's PLANNING list-entry id for an AniList media id, or None.
 
         AniList's DeleteMediaListEntry keys off the *list-entry* id, not the media
@@ -1078,7 +1087,7 @@ class AniListClient:
         if not self.has_token() or not media_id:
             return None
         target = int(media_id)
-        for e in self._list_entries("PLANNING", ["UPDATED_TIME_DESC"]):
+        for e in self._list_entries("PLANNING", ["UPDATED_TIME_DESC"], use_cache=not fresh):
             if int((e.get("media") or {}).get("id") or 0) == target:
                 return e.get("id")
         return None
@@ -1106,6 +1115,18 @@ class AniListClient:
         return entry.get("id") if entry else None
 
     def list_state(self, media_id):
+        """Detail-button state with the user's LOCAL decisions applied over AniList's (local-first:
+        a favourite / like / dislike shows instantly, before the background queue has synced it)."""
+        state = self._server_list_state(media_id)
+        local_fav = favorites.local_favorite(media_id)
+        local_rating = favorites.local_rating(media_id)
+        if local_fav is not None:
+            state["planning"] = local_fav
+        if local_rating is not None:
+            state["rating"] = local_rating
+        return state
+
+    def _server_list_state(self, media_id):
         """Detail-button state for a media id: {'planning': bool, 'rating': str}.
 
         rating is 'like' / 'dislike' / '' derived from the user's 0-100 score (the
@@ -1143,6 +1164,78 @@ class AniListClient:
             _CACHE.set(PROGRESS_QUERY, {"userId": uid, "mediaId": int(media_id)}, {"MediaList": entry})
 
     def save_media_score(self, mal_id, sync_type):
+        """Favourite / like / dislike / reset, LOCAL-FIRST and instant: the decision is stored
+        locally (see favorites.py) and queued; the boot service reconciles it with AniList in
+        the background. Like adds to favourites, dislike removes from them. No network here."""
+        if not self.has_token():
+            return False, "not_logged_in"
+        media = self.get_media_lean(mal_id=int(mal_id))
+        if not media or not media.get("id"):
+            return False, "no_media"
+        mid, mal = int(media["id"]), int(mal_id)
+        if sync_type in ("favorites", "watchlist"):
+            current = favorites.local_favorite(mid)
+            if current is None:
+                entry = self._entry(mid) or {}
+                current = (entry.get("status") or "").upper() == "PLANNING"
+            favorites.set_favorite(mid, mal, not current)
+            return True, ("removed" if current else "added")
+        if sync_type == "like":
+            favorites.set_favorite(mid, mal, True)
+            favorites.set_rating(mid, mal, "like", 85.0)
+            return True, "like"
+        if sync_type == "dislike":
+            favorites.set_favorite(mid, mal, False)
+            favorites.set_rating(mid, mal, "dislike", 25.0)
+            return True, "dislike"
+        if sync_type == "reset":
+            favorites.reset(mid, mal)
+            return True, "reset"
+        return False, "unknown"
+
+    def process_job(self, job):
+        """Send ONE queued favourites job to AniList (boot service). True = done / nothing to do."""
+        mid, op = int(job["id"]), job["op"]
+        clear_user_state_caches()                 # decide from AniList's current state, not a cached one
+        if op == "fav":
+            entry_id = self._planning_entry_id(mid, fresh=True)
+            if job.get("value"):
+                if entry_id:
+                    return True
+                data = self._post("""
+                    mutation ($mediaId: Int, $status: MediaListStatus) {
+                        SaveMediaListEntry(mediaId: $mediaId, status: $status) { id status }
+                    }""", {"mediaId": mid, "status": "PLANNING"})
+                return bool((data or {}).get("SaveMediaListEntry"))
+            if not entry_id:
+                return True
+            data = self._post("""
+                mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }""", {"id": int(entry_id)})
+            return bool(((data or {}).get("DeleteMediaListEntry") or {}).get("deleted"))
+        if op == "score":
+            existing = self._entry(mid) or {}
+            status = existing.get("status")
+            if not status:
+                media = self.get_media_lean(anilist_id=mid) or {}
+                status = "COMPLETED" if (media.get("format") or "").upper() in ("MOVIE", "ONE_SHOT") else "CURRENT"
+            data = self._post("""
+                mutation ($mediaId: Int, $score: Float, $status: MediaListStatus) {
+                    SaveMediaListEntry(mediaId: $mediaId, score: $score, status: $status) {
+                        id status progress score(format: POINT_100)
+                    }
+                }""", {"mediaId": mid, "score": float(job["value"]), "status": status})
+            return bool((data or {}).get("SaveMediaListEntry"))
+        if op == "reset":
+            entry_id = self._entry_id(mid)
+            if not entry_id:
+                return True
+            data = self._post("""
+                mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }""", {"id": int(entry_id)})
+            return bool(((data or {}).get("DeleteMediaListEntry") or {}).get("deleted"))
+        return True                                # unknown op: drop it rather than retry forever
+
+    def sync_media_score(self, mal_id, sync_type):
+        """Direct (blocking) AniList write; the original implementation behind the local-first facade."""
         if not self.has_token():
             return False, "not_logged_in"
         media = self.get_media(mal_id=int(mal_id))

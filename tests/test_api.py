@@ -589,7 +589,7 @@ class TestSaveMediaScoreFavorites:
 
     def test_favorites_adds_when_absent(self, client):
         c = self._client(client, on_list=False, post_result={"SaveMediaListEntry": {"id": 1, "status": "PLANNING"}})
-        ok, action = c.save_media_score(40748, "favorites")
+        ok, action = c.sync_media_score(40748, "favorites")
         assert ok is True
         assert action == "added"
         # PLANNING save mutation issued with the resolved media id
@@ -598,7 +598,7 @@ class TestSaveMediaScoreFavorites:
 
     def test_favorites_removes_when_present(self, client):
         c = self._client(client, on_list=True, post_result={"DeleteMediaListEntry": {"deleted": True}})
-        ok, action = c.save_media_score(40748, "favorites")
+        ok, action = c.sync_media_score(40748, "favorites")
         assert ok is True
         assert action == "removed"
         # DeleteMediaListEntry must be keyed by the list-entry id (555), not mediaId.
@@ -607,12 +607,12 @@ class TestSaveMediaScoreFavorites:
 
     def test_watchlist_alias_behaves_like_favorites(self, client):
         c = self._client(client, on_list=False, post_result={"SaveMediaListEntry": {"id": 2}})
-        ok, action = c.save_media_score(40748, "watchlist")
+        ok, action = c.sync_media_score(40748, "watchlist")
         assert (ok, action) == (True, "added")
 
     def test_favorites_without_token_is_noop(self, client):
         client.has_token = MagicMock(return_value=False)
-        ok, reason = client.save_media_score(40748, "favorites")
+        ok, reason = client.sync_media_score(40748, "favorites")
         assert ok is False
         assert reason == "not_logged_in"
 
@@ -622,7 +622,7 @@ class TestSaveMediaScoreFavorites:
         client._entry_id = MagicMock(return_value=777)
         client._post = MagicMock(return_value={"DeleteMediaListEntry": {"deleted": True}})
         client._seed_entry = MagicMock()
-        ok, action = client.save_media_score(40748, "reset")
+        ok, action = client.sync_media_score(40748, "reset")
         assert (ok, action) == (True, "reset")
         assert "DeleteMediaListEntry(id:" in client._post.call_args[0][0]
         assert client._post.call_args[0][1] == {"id": 777}
@@ -632,7 +632,7 @@ class TestSaveMediaScoreFavorites:
         client.get_media = MagicMock(return_value={"id": 99, "format": "TV"})
         client._entry_id = MagicMock(return_value=None)
         client._post = MagicMock()
-        ok, action = client.save_media_score(40748, "reset")
+        ok, action = client.sync_media_score(40748, "reset")
         assert (ok, action) == (True, "reset")
         client._post.assert_not_called()
 
@@ -652,21 +652,21 @@ class TestSaveMediaScoreRating:
     def test_like_preserves_existing_planning_status(self, client):
         # Liking a favourited (PLANNING) title keeps it PLANNING -> stays on My List.
         c = self._client(client, "PLANNING")
-        ok, action = c.save_media_score(40748, "like")
+        ok, action = c.sync_media_score(40748, "like")
         assert (ok, action) == (True, "like")
         assert c._post.call_args[0][1] == {"mediaId": 99, "score": 85.0, "status": "PLANNING"}
 
     def test_like_new_entry_defaults_current(self, client):
         # No existing entry -> a TV title defaults to CURRENT.
         c = self._client(client, None)
-        ok, action = c.save_media_score(40748, "like")
+        ok, action = c.sync_media_score(40748, "like")
         assert (ok, action) == (True, "like")
         assert c._post.call_args[0][1]["status"] == "CURRENT"
         assert c._post.call_args[0][1]["score"] == 85.0
 
     def test_dislike_preserves_existing_current_status(self, client):
         c = self._client(client, "CURRENT")
-        ok, action = c.save_media_score(40748, "dislike")
+        ok, action = c.sync_media_score(40748, "dislike")
         assert (ok, action) == (True, "dislike")
         assert c._post.call_args[0][1] == {"mediaId": 99, "score": 25.0, "status": "CURRENT"}
 
@@ -686,7 +686,7 @@ class TestEntrySeeding:
         saved = {"id": 5, "status": "CURRENT", "progress": 0, "score": 85}
         client._post = MagicMock(return_value={"SaveMediaListEntry": saved})
         client._seed_entry = MagicMock()
-        assert client.save_media_score(40748, "like") == (True, "like")
+        assert client.sync_media_score(40748, "like") == (True, "like")
         assert cleared == [1]
         client._seed_entry.assert_called_once_with(99, saved)
 

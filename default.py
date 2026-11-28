@@ -124,24 +124,14 @@ def sync_trakt_rating(args):
     # an entry on then straight back off. Held across the refresh so it doesn't
     # vanish before the label/icon flip. Closed in finally so an error never leaves
     # the spinner stuck.
-    _busy_open()
-    ok = False
-    try:
-        ok, action = client.save_media_score(int(mal_id), sync_type)
-        if ok:
-            # save_media_score already invalidated ONLY the viewer's list state (My List
-            # collections) and seeded the fresh list entry from the mutation response,
-            # so the refreshed detail's on-list/rating state (OnMyList/MyRating) is an
-            # instant cache hit. No success toast: the favourite button's label/icon
-            # flip is the feedback. We deliberately do NOT wipe the whole cache nor
-            # pre-warm My List here -- that was ~8 sequential requests behind a modal
-            # spinner (very slow on a Shield); My List re-fetches lazily when shown.
-            bump_widget_reload()
-            xbmc.executebuiltin("Container.Refresh")
-            xbmc.sleep(_REFRESH_SETTLE_MS)
-    finally:
-        _busy_close()
-        perf.log_summary({"action": "rate:%s" % sync_type}, status="ok" if ok else "failed")
+    # Local-first: save_media_score only writes the local store + queues the AniList sync (done in
+    # the background by the boot service), so there is nothing to wait for -- no spinner. Refresh
+    # the views so the new state (My List row, favourite / like buttons) shows at once.
+    ok, action = client.save_media_score(int(mal_id), sync_type)
+    if ok:
+        bump_widget_reload()
+        xbmc.executebuiltin("Container.Refresh")
+    perf.log_summary({"action": "rate:%s" % sync_type}, status="ok" if ok else "failed")
     if not ok:
         xbmcgui.Dialog().notification(
             ADDON.getAddonInfo("name"),

@@ -12,7 +12,8 @@ import time
 import xbmc
 
 from resources.lib.auth import has_anilist_token
-from resources.lib.api import AniListClient, take_refresh_jobs
+from resources.lib import favorites
+from resources.lib.api import AniListClient, clear_user_state_caches, take_refresh_jobs
 from resources.lib.window_state import bump_widget_reload
 
 _RESYNC_INTERVAL = 3600  # re-pull the AniList list hourly while Kodi runs
@@ -44,6 +45,25 @@ def process_one_refresh(client):
         return False
 
 
+def process_one_favorite(client):
+    """Send ONE due favourites/rating job to AniList. None = nothing due, True/False = done/failed
+    (a failed job stays queued with backoff; the local favourite stays regardless)."""
+    job = favorites.next_due()
+    if job is None:
+        return None
+    try:
+        ok = bool(client.process_job(job))
+    except Exception as exc:
+        xbmc.log("[8nime] favourites sync failed: %s" % exc, xbmc.LOGWARNING)
+        ok = False
+    if ok:
+        favorites.done(job)
+        clear_user_state_caches()
+    else:
+        favorites.failed(job)
+    return ok
+
+
 def main():
     monitor = xbmc.Monitor()
     sync_now()  # once, as soon as Kodi opens
@@ -57,6 +77,7 @@ def main():
             sync_now()
             next_sync = time.time() + _RESYNC_INTERVAL
         client = client or AniListClient()   # one long-lived client: warm session, no imports
+        process_one_favorite(client)          # local-first favourites -> AniList, one job per tick
         changed = process_one_refresh(client)
         if changed is None:
             if dirty:                         # queue drained and something really changed
