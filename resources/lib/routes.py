@@ -6,7 +6,7 @@ import xbmcaddon
 import xbmcgui
 import xbmcplugin
 
-from resources.lib import perf
+from resources.lib import perf, store
 from resources.lib.api import (
     AniListClient,
     current_season_year,
@@ -99,6 +99,26 @@ TMDB_GENRE_MAP = {
 _ANILIST_PER_PAGE = 50
 # Default row size for widget=true requests (see RouteHandler._limit).
 _WIDGET_LIMIT = 20
+
+# Home rows hide titles already shown by a higher-priority row. Order = priority (first wins).
+# Continue Watching and My List sit above all of these; their ids are published to a small
+# registry (rows.json) by their own routes because they are user state, not cached queries.
+_ROW_PRIORITY = {
+    "tv": [
+        ("list", "latest-tv-shows"),       # Airing this season
+        ("list", "last-season-tv"),        # Last season
+        ("trending", ""),                  # Trending
+        ("list", "all-time-popular-tv"),   # Popular
+        ("list", "imdb-top-rated-tv-shows"),  # Top rated
+        ("upcoming", ""),                  # Upcoming
+    ],
+    "movie": [
+        ("list", "new-movies"),
+        ("list", "all-time-popular-movies"),
+        ("list", "imdb-top-rated-movies"),
+    ],
+}
+_ROWS_FILE = "rows.json"
 
 INFO_ROUTES = {
     "details": "details",
@@ -241,24 +261,10 @@ class RouteHandler:
         # category browses) is assembled by merging consecutive AniList pages. With
         # the default view_size (<=50) this is one fetch, identical to before.
         view_size = max(1, int(view_size or self._limit()))
-        fetches = max(1, -(-view_size // _ANILIST_PER_PAGE))  # ceil(view_size / 50)
         view_page = self._page()
-        base = dict(variables)
-        base.setdefault("isAdult", False)
-        # One fetch only needs view_size items: ask AniList for exactly that (the page
-        # index stays consistent because view_size is fixed for a given view). Multi-
-        # fetch views (e.g. 100 = 2 x 50) keep AniList's max page size.
-        base["perpage"] = view_size if fetches == 1 else _ANILIST_PER_PAGE
-
-        media, has_next = [], False
-        for i in range(fetches):
-            vars_i = dict(base)
-            vars_i["page"] = (view_page - 1) * fetches + i + 1
-            with perf.phase("fetch"):          # cache read (or network) + JSON parse
-                page_media, has_next = self.client.browse(vars_i, trending=trending)
-            media.extend(page_media)
-            if not has_next:
-                break
+        exclude = self._row_exclusions(variables, trending) if self.is_widget else None
+        with perf.phase("fetch"):              # cache read (or network) + JSON parse
+            media, has_next = self._fetch_media(variables, trending, view_size, view_page, exclude)
 
         with perf.phase("build"):              # Python + per-item xbmcgui ListItem calls
             items = build_items(media)
@@ -288,6 +294,106 @@ class RouteHandler:
         # empty listing -- the "next page gets stuck" symptom.
         xbmcplugin.endOfDirectory(self.handle, cacheToDisc=False)
         return True
+
+    def _fetch_media(self, variables, trending, view_size, view_page, exclude=None):
+        """One displayed page of AniList media, `view_size` long. A page larger than AniList's cap
+        is assembled from consecutive pages. `exclude` (AniList ids) are dropped; the fetch is
+        over-sized by their count so the row still fills (single-fetch views only)."""
+        fetches = max(1, -(-view_size // _ANILIST_PER_PAGE))  # ceil(view_size / 50)
+        base = dict(variables)
+        base.setdefault("isAdult", False)
+        # One fetch only needs view_size items: ask AniList for exactly that (the page index
+        # stays consistent because view_size is fixed for a given view).
+        if fetches == 1:
+            base["perpage"] = min(_ANILIST_PER_PAGE, view_size + (len(exclude) if exclude else 0))
+        else:
+            base["perpage"] = _ANILIST_PER_PAGE
+        media, has_next = [], False
+        for i in range(fetches):
+            vars_i = dict(base)
+            vars_i["page"] = (view_page - 1) * fetches + i + 1
+            page_media, has_next = self.client.browse(vars_i, trending=trending)
+            media.extend(page_media)
+            if not has_next:
+                break
+        if exclude:
+            media = [m for m in media if int(m.get("id") or 0) not in exclude]
+            media = media[:view_size]
+        return media, has_next
+
+    # -- Home row de-duplication ------------------------------------------------------------
+
+    def _row_key(self):
+        info = self.params.get("info", "")
+        if info in ("trakt_trending", "trending_day"):
+            return ("trending", "")
+        if info == "anilist_upcoming":
+            return ("upcoming", "")
+        if info == "trakt_userlist":
+            return ("list", self.params.get("list_slug", ""))
+        return None
+
+    def _row_query(self, key, tmdb_type):
+        """(variables, trending) of a Home row -- the single definition shared by the row
+        itself and by the lower rows that must know what it shows."""
+        kind, slug = key
+        variables = self._media_vars(tmdb_type)
+        if kind == "trending":
+            return variables, True
+        if kind == "upcoming":
+            season, year = self._season_vars("next")
+            variables.update(season=season, year=year, sort=["POPULARITY_DESC", "SCORE_DESC"])
+            return variables, False
+        preset = USERLIST_SLUGS.get(slug, {})
+        if preset.get("format"):
+            variables["format"] = preset["format"]
+        variables["sort"] = preset.get("sort", ["SCORE_DESC", "POPULARITY_DESC"])
+        if preset.get("seasonal"):
+            season, year = self._season_vars(preset["seasonal"])
+            variables["season"] = season
+            variables["year"] = year
+        elif preset.get("year"):
+            _, year = self._season_vars(preset["year"])
+            variables["year"] = year
+        return variables, False
+
+    def _row_exclusions(self, variables, trending):
+        """AniList ids this widget row must not repeat: Continue Watching + My List, then what
+        every higher-priority row displays. Those rows are recomputed from the same cached
+        queries the rows themselves use (same variables + over-fetch => same cache keys), so
+        this costs cache reads, not requests, and is identical whatever order Kodi loads the
+        rows in. None = no de-duplication (opt-out, paged, or not a ranked row)."""
+        if self.params.get("dedup", "").lower() == "false" or self._page() != 1:
+            return None
+        key = self._row_key()
+        group = "movie" if self.params.get("tmdb_type", "tv") == "movie" else "tv"
+        ranked = _ROW_PRIORITY[group]
+        if key not in ranked:
+            return None
+        limit = self._limit()
+        exclude = self._registry_ids()
+        for higher in ranked[: ranked.index(key)]:
+            v, t = self._row_query(higher, group)
+            with perf.phase("dedup"):
+                media, _ = self._fetch_media(v, t, limit, 1, exclude or None)
+            exclude |= {int(m.get("id") or 0) for m in media}
+        return exclude or None
+
+    @staticmethod
+    def _registry_ids():
+        data = store.read_json(store.store_path(_ROWS_FILE), {}) or {}
+        return {int(i) for ids in data.values() for i in ids}
+
+    @staticmethod
+    def _publish_row(name, media):
+        """Remember which titles a user-state row (nextup / mylist) shows, for the ranked rows."""
+        try:
+            path = store.store_path(_ROWS_FILE)
+            data = store.read_json(path, {}) or {}
+            data[name] = [int(m.get("id") or 0) for m in media]
+            store.atomic_write_json(path, data)
+        except Exception:
+            pass
 
     @staticmethod
     def _pager_entry(kind, page):
@@ -326,7 +432,8 @@ class RouteHandler:
         # Season-locking previously made this row collapse into the same titles as
         # the season-scoped "Popular" row; a global trending pool is both the
         # Crunchyroll/AniList convention and clearly distinct from all-time popular.
-        return self._browse(self._media_vars(), trending=True)
+        variables, trending = self._row_query(("trending", ""), self.params.get("tmdb_type", "tv"))
+        return self._browse(variables, trending=trending)
 
     def trakt_popular(self):
         variables = self._media_vars()
@@ -347,6 +454,8 @@ class RouteHandler:
             xbmcplugin.endOfDirectory(self.handle, succeeded=True, cacheToDisc=False)
             return True
         media, has_next = self.client.watchlist(page=self._page(), per_page=self._limit())
+        if self._page() == 1:
+            self._publish_row("mylist", media)
         items = build_items(media)
         if items:
             xbmcplugin.addDirectoryItems(self.handle, self._directory_entries(items))
@@ -357,24 +466,12 @@ class RouteHandler:
         return True
 
     def trakt_userlist(self):
-        slug = self.params.get("list_slug", "")
-        variables = self._media_vars()
-        preset = USERLIST_SLUGS.get(slug, {})
-        if preset.get("format"):
-            variables["format"] = preset["format"]
-        variables["sort"] = preset.get("sort", ["SCORE_DESC", "POPULARITY_DESC"])
-        if preset.get("seasonal"):
-            season, year = self._season_vars(preset["seasonal"])
-            variables["season"] = season
-            variables["year"] = year
-        elif preset.get("year"):
-            # Year-only scope (no season filter): keeps the row broad/populated.
-            _, year = self._season_vars(preset["year"])
-            variables["year"] = year
-        return self._browse(variables, trending=False)
+        variables, trending = self._row_query(("list", self.params.get("list_slug", "")), self.params.get("tmdb_type", "tv"))
+        return self._browse(variables, trending=trending)
 
     def anilist_nextup(self):
         media = self.client.next_up()
+        self._publish_row("nextup", media)
         items = build_items(media)
         if items:
             xbmcplugin.addDirectoryItems(self.handle, self._directory_entries(items))
@@ -383,12 +480,8 @@ class RouteHandler:
         return True
 
     def anilist_upcoming(self):
-        variables = self._media_vars()
-        season, year = self._season_vars("next")
-        variables["season"] = season
-        variables["year"] = year
-        variables["sort"] = ["POPULARITY_DESC", "SCORE_DESC"]
-        return self._browse(variables, trending=False)
+        variables, trending = self._row_query(("upcoming", ""), self.params.get("tmdb_type", "tv"))
+        return self._browse(variables, trending=trending)
 
     def discover(self):
         info = InfoHandler(self.handle, self.params)
