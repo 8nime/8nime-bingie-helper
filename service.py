@@ -18,7 +18,17 @@ from resources.lib.window_state import bump_widget_reload
 
 _RESYNC_INTERVAL = 3600  # re-pull the AniList list hourly while Kodi runs
 _REFRESH_BUSY_TICK = 2.5  # while the queue has work (detail + season-list prewarm = ~2 requests per job; stay well under AniList 90/min)
+_IDLE_BEFORE_RELOAD = 30  # seconds without remote input before a Home-wide reload is allowed (it resets every row's scroll)
 _REFRESH_TICK = 1.5      # seconds between background cache refreshes (one query per tick)
+
+
+def user_idle(seconds=_IDLE_BEFORE_RELOAD):
+    """True when nobody has pressed a key for `seconds`. Reloading widgets while the user scrolls a row
+    snaps it back to its first item, so refreshed data is applied only when the remote is idle."""
+    try:
+        return xbmc.getGlobalIdleTime() >= seconds
+    except Exception:
+        return True
 
 
 def sync_now():
@@ -83,7 +93,7 @@ def main():
         changed = process_one_refresh(client)
         busy = changed is not None
         if changed is None:
-            if dirty:                         # queue drained and something really changed
+            if dirty and user_idle():         # queue drained, something really changed, nobody is scrolling
                 bump_widget_reload()
                 dirty = False
         else:

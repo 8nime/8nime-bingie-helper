@@ -845,3 +845,21 @@ class TestPrewarmDetails:
         monkeypatch.setattr(client, "_post", lambda *a, **k: {"Media": {"id": 1}})
         monkeypatch.setattr(api._CACHE, "get_stale_entry", lambda q, v=None: None)
         assert client.refresh_job({"q": "query { x }", "v": {}, "prewarm": True}) is False
+
+
+class TestVolatileFieldsDoNotTriggerReload:
+    def test_countdown_and_popularity_are_not_a_change(self, client, monkeypatch):
+        from resources.lib import api
+        old = {"Media": {"id": 1, "popularity": 10, "nextAiringEpisode": {"episode": 3, "timeUntilAiring": 500}}}
+        new = {"Media": {"id": 1, "popularity": 99, "nextAiringEpisode": {"episode": 3, "timeUntilAiring": 120}}}
+        monkeypatch.setattr(client, "_post", lambda *a, **k: new)
+        monkeypatch.setattr(api._CACHE, "get_stale_entry", lambda q, v=None: (old, 0))
+        assert client.refresh_job({"q": "query { x }", "v": {}}) is False
+
+    def test_real_change_still_reported(self, client, monkeypatch):
+        from resources.lib import api
+        old = {"Media": {"id": 1, "episodes": 12, "popularity": 10}}
+        new = {"Media": {"id": 1, "episodes": 13, "popularity": 10}}
+        monkeypatch.setattr(client, "_post", lambda *a, **k: new)
+        monkeypatch.setattr(api._CACHE, "get_stale_entry", lambda q, v=None: (old, 0))
+        assert client.refresh_job({"q": "query { x }", "v": {}}) is True

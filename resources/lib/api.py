@@ -571,6 +571,20 @@ def clear_all_caches(expired_only=False):
     return removed
 
 
+# Fields that change on every fetch without any visible edit (countdowns, popularity counters).
+# They must not count as "the row changed" or every background refresh reloads the whole Home screen.
+_VOLATILE_KEYS = frozenset({"timeUntilAiring", "popularity", "trending", "favourites", "updatedAt"})
+
+
+def _stable(obj):
+    """`obj` without volatile counters, for change detection only."""
+    if isinstance(obj, dict):
+        return {k: _stable(v) for k, v in obj.items() if k not in _VOLATILE_KEYS}
+    if isinstance(obj, list):
+        return [_stable(v) for v in obj]
+    return obj
+
+
 class AniListClient:
     # The HTTP session is created on FIRST USE, not in __init__: importing `requests` /
     # urllib3 is ~75% of the helper's import time and a warm (cache-hit) call never
@@ -1179,7 +1193,7 @@ class AniListClient:
                 except Exception:
                     pass
             return False
-        return data is not None and (old is None or data != old[0])
+        return data is not None and (old is None or _stable(data) != _stable(old[0]))
 
     def prewarm_details(self, media_list, limit=8):
         """Queue the heavy detail record of the first `limit` titles of a row for the boot service

@@ -33,3 +33,13 @@ class TestServiceSync:
         monkeypatch.setattr(service, "has_anilist_token", lambda: True)
         monkeypatch.setattr(service, "AniListClient", BoomClient)
         assert service.sync_now() == 0  # logged + swallowed, never raises
+
+
+class TestUserIdle:
+    def test_idle_after_threshold(self, monkeypatch):
+        monkeypatch.setattr(service.xbmc, "getGlobalIdleTime", lambda: 45, raising=False)
+        assert service.user_idle() is True
+
+    def test_active_user_defers_reload(self, monkeypatch):
+        monkeypatch.setattr(service.xbmc, "getGlobalIdleTime", lambda: 3, raising=False)
+        assert service.user_idle() is False
