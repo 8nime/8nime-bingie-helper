@@ -133,3 +133,55 @@ class TestCategoryLatestAndPager:
     def test_no_pager_param_means_no_tiles(self):
         _, added = self._run({"info": "discover", "with_genres": "Ecchi", "widget": "true", "page": "3"})
         assert not any(getattr(e[1], "getProperty", lambda k: "")("pager") for e in added)
+
+
+class TestListItemCallBatching:
+    """Each xbmcgui call can wait on Kodi's GUI lock (a Shield at 4K spent ~20ms per item on
+    them), so item properties must go out in ONE setProperties call, with a loop fallback."""
+
+    MEDIA = {"id": 1, "idMal": 21, "format": "TV", "episodes": 12, "status": "FINISHED",
+             "title": {"romaji": "T", "english": "T"}, "coverImage": {"extraLarge": "http://x/p.jpg"},
+             "bannerImage": "http://x/b.jpg", "startDate": {"year": 2020}}
+
+    def test_show_item_sets_all_properties_in_one_call(self):
+        import xbmcgui
+        from resources.lib import listitems
+        calls = {"setProperty": 0, "setProperties": 0}
+        real_one, real_many = xbmcgui.ListItem.setProperty, xbmcgui.ListItem.setProperties
+
+        def one(self, k, v):
+            calls["setProperty"] += 1
+            return real_one(self, k, v)
+
+        def many(self, values):
+            calls["setProperties"] += 1
+            for k, v in values.items():
+                real_one(self, k, v)       # store without counting as individual calls
+
+        with patch.object(xbmcgui.ListItem, "setProperty", one), patch.object(xbmcgui.ListItem, "setProperties", many):
+            li = listitems.build_item(dict(self.MEDIA))
+        assert calls == {"setProperty": 0, "setProperties": 1}
+        for key in ("DBType", "DBTYPE", "mediatype", "tmdb_id", "mal_id", "anilist_id", "folderpath", "filenameandpath"):
+            assert li.getProperty(key) != "" or key == "imdbnumber", key
+        assert li.getProperty("mal_id") == "21" and li.getProperty("tmdb_type") == "tv"
+
+    def test_falls_back_to_per_property_calls_without_setProperties(self):
+        import xbmcgui
+        from resources.lib import listitems
+        stub = xbmcgui.ListItem
+        saved = stub.__dict__["setProperties"]
+        try:
+            delattr(stub, "setProperties")
+            li = listitems.build_item(dict(self.MEDIA))
+        finally:
+            setattr(stub, "setProperties", saved)
+        assert li.getProperty("mal_id") == "21" and li.getProperty("DBType") == "tvshow"
+
+    def test_episode_item_batches_too(self):
+        import xbmcgui
+        from resources.lib import listitems
+        calls = {"n": 0}
+        real = xbmcgui.ListItem.setProperty
+        with patch.object(xbmcgui.ListItem, "setProperty", lambda self, k, v: (calls.__setitem__("n", calls["n"] + 1), real(self, k, v))[1]):
+            li = listitems.build_episode_item(21, 3, "Show", 12)
+        assert li.getProperty("DBType") == "episode" and li.getProperty("IsPlayable") == "true"

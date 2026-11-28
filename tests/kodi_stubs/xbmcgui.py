@@ -165,6 +165,11 @@ class ListItem:
             self._video_tag = VideoInfoTag()
         return self._video_tag
 
+    def setProperties(self, values):
+        """Kodi 20+: set many properties in one call."""
+        for key, value in values.items():
+            self.setProperty(key, value)
+
     def setProperty(self, key, value):
         self._properties[key] = str(value)
 

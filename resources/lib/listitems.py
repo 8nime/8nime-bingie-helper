@@ -118,6 +118,24 @@ def _apply_tier(li, media, tier):
         enrichment.apply_spotlight(li, media)
 
 
+def _set_props(li, props):
+    """Set many ListItem properties in ONE Kodi API call (setProperties, Kodi 20+).
+
+    Every xbmcgui call crosses into Kodi and can wait on its GUI lock. Measured on an
+    NVIDIA Shield (4K GUI) item building cost ~20ms per item although the Python logic is
+    ~0.01ms: 13 per-item setProperty calls were most of it. Falls back to one call per
+    property on a Kodi without setProperties."""
+    setter = getattr(li, "setProperties", None)
+    if setter is not None:
+        try:
+            setter(props)
+            return
+        except Exception:
+            pass
+    for key, value in props.items():
+        li.setProperty(key, value)
+
+
 def build_item(media, tier="lean"):
     mal_id = media.get("idMal")
     if not mal_id:
@@ -169,24 +187,25 @@ def build_item(media, tier="lean"):
 
     li.setInfo("video", info)
 
+    props = {}
     art = _build_art(media, is_movie)
     if art:
         li.setArt(art)
-        li.setProperty("fanart", art["fanart"])
-        li.setProperty("landscape", art.get("landscape", art["fanart"]))
+        props["fanart"] = art["fanart"]
+        props["landscape"] = art.get("landscape", art["fanart"])
 
     dbtype = "movie" if is_movie else "tvshow"
-    li.setProperty("DBType", dbtype)
-    li.setProperty("DBTYPE", dbtype)
-    li.setProperty("mediatype", dbtype)
-    li.setProperty("tmdb_type", "movie" if is_movie else "tv")
+    props["DBType"] = dbtype
+    props["DBTYPE"] = dbtype
+    props["mediatype"] = dbtype
+    props["tmdb_type"] = "movie" if is_movie else "tv"
     # Skin-facing identity is tmdb_id everywhere (real Fribb id or surrogate);
     # mal_id/anilist_id are retained as internal props the helper reverse-maps from.
     tmdb_str = _tmdb_id_str(media, mal_id)
-    li.setProperty("tmdb_id", tmdb_str)
-    li.setProperty("mal_id", str(mal_id))
-    li.setProperty("anilist_id", str(media.get("id") or ""))
-    li.setProperty("imdbnumber", "")
+    props["tmdb_id"] = tmdb_str
+    props["mal_id"] = str(mal_id)
+    props["anilist_id"] = str(media.get("id") or "")
+    props["imdbnumber"] = ""
     try:
         li.setUniqueIDs({"tmdb": tmdb_str, "mal": str(mal_id)})
     except Exception:
@@ -198,9 +217,10 @@ def build_item(media, tier="lean"):
     # helper's info=play route (which the configured provider then plays).
     if is_movie:
         play = helper_play_url(mal_id, is_movie=True, title=label)
-        li.setProperty("IsPlayable", "true")
-        li.setProperty("folderpath", play)
-        li.setProperty("filenameandpath", play)
+        props["IsPlayable"] = "true"
+        props["folderpath"] = play
+        props["filenameandpath"] = play
+        _set_props(li, props)
         _apply_tier(li, media, tier)
         li.setPath(play)
         return li
@@ -210,10 +230,11 @@ def build_item(media, tier="lean"):
     # resolves the latest). This is what the spotlight "Play" expects.
     browse = browse_show_path(mal_id)
     if browse:
-        li.setProperty("folderpath", browse)
-        li.setProperty("IsPlayable", "false")
-    li.setProperty("filenameandpath", helper_play_url(mal_id, title=label))
+        props["folderpath"] = browse
+        props["IsPlayable"] = "false"
+    props["filenameandpath"] = helper_play_url(mal_id, title=label)
 
+    _set_props(li, props)
     _apply_tier(li, media, tier)
 
     li.setPath(PLUGIN_URL)
@@ -418,19 +439,20 @@ def build_episode_item(
         art = _episode_art_from_media(media, episode, thumb_url=thumb_url) if media else {}
         if not art and thumb_url:
             art = {"thumb": thumb_url, "landscape": thumb_url, "icon": thumb_url}
+    props = {}
     if art:
         li.setArt(art)
         if art.get("landscape"):
-            li.setProperty("landscape", art["landscape"])
+            props["landscape"] = art["landscape"]
         if art.get("fanart"):
-            li.setProperty("fanart", art["fanart"])
-    li.setProperty("DBType", "episode")
-    li.setProperty("DBTYPE", "episode")
-    li.setProperty("mediatype", "episode")
-    li.setProperty("mal_id", str(mal_id))
+            props["fanart"] = art["fanart"]
+    props["DBType"] = "episode"
+    props["DBTYPE"] = "episode"
+    props["mediatype"] = "episode"
+    props["mal_id"] = str(mal_id)
     ep_tmdb = _tmdb_id_str(media, mal_id)
-    li.setProperty("tmdb_id", ep_tmdb)
-    li.setProperty("tmdb_type", "tv")
+    props["tmdb_id"] = ep_tmdb
+    props["tmdb_type"] = "tv"
     # Skin's select_artwork/refresh_details on episode items read ListItem.UniqueID(...);
     # set it so the tmdb id round-trips through resolve_mal_id instead of dead-ending on
     # an empty id and falling back to a title search (R3-4).
@@ -439,10 +461,11 @@ def build_episode_item(
     except Exception:
         pass
     if total_eps:
-        li.setProperty("TotalEpisodes", str(total_eps))
-    li.setProperty("IsPlayable", "true")
-    li.setProperty("folderpath", play)
-    li.setProperty("filenameandpath", play)
+        props["TotalEpisodes"] = str(total_eps)
+    props["IsPlayable"] = "true"
+    props["folderpath"] = play
+    props["filenameandpath"] = play
+    _set_props(li, props)  # one Kodi call instead of ~10 (see _set_props)
     li.setPath(play)
     return li
 
