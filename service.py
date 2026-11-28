@@ -18,17 +18,36 @@ from resources.lib.window_state import bump_widget_reload
 
 _RESYNC_INTERVAL = 3600  # re-pull the AniList list hourly while Kodi runs
 _REFRESH_BUSY_TICK = 2.5  # while the queue has work (detail + season-list prewarm = ~2 requests per job; stay well under AniList 90/min)
-_IDLE_BEFORE_RELOAD = 30  # seconds without remote input before a Home-wide reload is allowed (it resets every row's scroll)
+_IDLE_BEFORE_RELOAD = 30
+_IDLE_ON_ROW = 600  # even with focus on a row, a reload is fine after 10 min with no input (nobody is scrolling)
 _REFRESH_TICK = 1.5      # seconds between background cache refreshes (one query per tick)
 
 
+# Home widget row containers (skin shortcuts: Continue Watching, My List, Airing ... Upcoming).
+_ROW_IDS = (1510, 1520) + tuple(range(23003, 23011))
+
+
+def user_in_row():
+    """True while focus sits on any Home widget row. A Home-wide widget reload resets every row to its
+    first item, so refreshed data is applied only when focus is NOT on a row."""
+    try:
+        return any(xbmc.getCondVisibility("Control.HasFocus(%d)" % cid) for cid in _ROW_IDS)
+    except Exception:
+        return False
+
+
 def user_idle(seconds=_IDLE_BEFORE_RELOAD):
-    """True when nobody has pressed a key for `seconds`. Reloading widgets while the user scrolls a row
-    snaps it back to its first item, so refreshed data is applied only when the remote is idle."""
+    """True when nobody has pressed a key for `seconds`."""
     try:
         return xbmc.getGlobalIdleTime() >= seconds
     except Exception:
         return True
+
+
+def reload_allowed():
+    """Apply refreshed rows only when it cannot move what the user is looking at: focus is off the
+    rows, or the screen has been idle long enough that they are not looking (screensaver, away)."""
+    return not user_in_row() or user_idle(_IDLE_ON_ROW)
 
 
 def sync_now():
@@ -93,7 +112,7 @@ def main():
         changed = process_one_refresh(client)
         busy = changed is not None
         if changed is None:
-            if dirty and user_idle():         # queue drained, something really changed, nobody is scrolling
+            if dirty and reload_allowed():    # queue drained, something really changed, focus is off the rows
                 bump_widget_reload()
                 dirty = False
         else:

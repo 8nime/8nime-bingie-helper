@@ -35,11 +35,21 @@ class TestServiceSync:
         assert service.sync_now() == 0  # logged + swallowed, never raises
 
 
-class TestUserIdle:
-    def test_idle_after_threshold(self, monkeypatch):
-        monkeypatch.setattr(service.xbmc, "getGlobalIdleTime", lambda: 45, raising=False)
-        assert service.user_idle() is True
+class TestReloadGate:
+    def _focus(self, monkeypatch, on):
+        monkeypatch.setattr(service.xbmc, "getCondVisibility", lambda c: on and c == "Control.HasFocus(23005)")
 
-    def test_active_user_defers_reload(self, monkeypatch):
-        monkeypatch.setattr(service.xbmc, "getGlobalIdleTime", lambda: 3, raising=False)
-        assert service.user_idle() is False
+    def test_blocked_while_focus_is_on_a_row(self, monkeypatch):
+        self._focus(monkeypatch, True)
+        monkeypatch.setattr(service.xbmc, "getGlobalIdleTime", lambda: 20, raising=False)
+        assert service.reload_allowed() is False
+
+    def test_allowed_when_focus_is_off_the_rows(self, monkeypatch):
+        self._focus(monkeypatch, False)
+        monkeypatch.setattr(service.xbmc, "getGlobalIdleTime", lambda: 0, raising=False)
+        assert service.reload_allowed() is True
+
+    def test_allowed_on_a_row_after_long_idle(self, monkeypatch):
+        self._focus(monkeypatch, True)
+        monkeypatch.setattr(service.xbmc, "getGlobalIdleTime", lambda: 700, raising=False)
+        assert service.reload_allowed() is True
