@@ -17,7 +17,7 @@ from resources.lib.api import AniListClient, clear_user_state_caches, take_refre
 from resources.lib.window_state import bump_widget_reload
 
 _RESYNC_INTERVAL = 3600  # re-pull the AniList list hourly while Kodi runs
-_REFRESH_BUSY_TICK = 0.8  # while the queue still has work (e.g. detail prewarm after Home loads)
+_REFRESH_BUSY_TICK = 2.5  # while the queue has work (detail + season-list prewarm = ~2 requests per job; stay well under AniList 90/min)
 _REFRESH_TICK = 1.5      # seconds between background cache refreshes (one query per tick)
 
 

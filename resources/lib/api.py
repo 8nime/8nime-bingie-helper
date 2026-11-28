@@ -1169,7 +1169,16 @@ class AniListClient:
         data = self._post(query, variables, force_refresh=True,
                           on_fresh=_REFRESH_HOOKS.get(job.get("hook")))
         if job.get("prewarm"):
-            return False          # first fill of a never-seen entry: nothing on screen changed
+            # First fill of a never-seen entry: nothing on screen changed. Also build the title's
+            # season list now (members fetched + cached), so opening its dialog is not a cold ~3 s.
+            media = (data or {}).get("Media") or {}
+            if (media.get("format") or "").upper() in ("TV", "TV_SHORT") and media.get("idMal"):
+                try:
+                    from resources.lib import franchise
+                    franchise.collect_tv_franchise(self, media)
+                except Exception:
+                    pass
+            return False
         return data is not None and (old is None or data != old[0])
 
     def prewarm_details(self, media_list, limit=8):
