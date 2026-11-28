@@ -373,3 +373,47 @@ class TestMembersForTmdb:
         _inject(tvdb_members={"76669": [[1, 1, 1, 1, 999, 1], [2, 2, 2, 1, 999, 2]]})
         assert season_map.members_for_tmdb(12345) == []
         assert len(season_map.members_for_tmdb(999)) == 2
+
+
+class TestShardedIndex:
+    """Lookups read one small shard instead of parsing the whole map."""
+
+    def _setup(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(season_map, "_cache_path", lambda: str(tmp_path / "season_map.json"))
+        season_map._SHARD_CACHE.clear()
+        season_map._IDX_READY.clear()
+        compact = {
+            "by_anilist": {"100": [5, 2, 7, 1, "slug-x"], "164": [5, 3, 7, 2, None]},
+            "by_mal": {"200": [5, 2, 7, 1, "slug-x"]},
+            "tvdb_members": {"5": [[100, 200, 2, 1, 7, 1], [164, 201, 3, 1, 7, 2]]},
+        }
+        season_map._save(compact, "sha")
+        season_map._LOADED = False                     # a fresh process
+        season_map._BY_ANILIST = season_map._BY_MAL = season_map._TVDB_MEMBERS = {}
+
+        def boom():
+            raise AssertionError("full map must not be parsed")
+
+        monkeypatch.setattr(season_map, "_load", boom)
+
+    def test_lookups_never_parse_the_full_map(self, tmp_path, monkeypatch):
+        self._setup(tmp_path, monkeypatch)
+        assert season_map.lookup(anilist_id=100) == (5, 2)
+        assert season_map.lookup(mal_id=200) == (5, 2)
+        assert season_map.tmdb_lookup(anilist_id=164) == (7, 2)
+        assert season_map.anime_planet_title(anilist_id=100) == "slug x"
+        assert [m["anilist"] for m in season_map.members(5)] == [100, 164]
+        assert season_map.lookup(anilist_id=999) == (None, None)
+        season_map._LOADED = False
+
+    def test_falls_back_to_the_full_load_without_an_index(self, tmp_path, monkeypatch):
+        self._setup(tmp_path, monkeypatch)
+        for f in (tmp_path / "season_map_idx").iterdir():
+            f.unlink()
+        season_map._SHARD_CACHE.clear()
+        season_map._IDX_READY.clear()
+        loaded = []
+        monkeypatch.setattr(season_map, "_load", lambda: loaded.append(1))
+        season_map.lookup(anilist_id=100)
+        assert loaded
+        season_map._LOADED = False

@@ -186,6 +186,102 @@ def _log(msg, level=None):
         pass
 
 
+# --------------------------------------------------------------------------- #
+# Sharded lookup index. A plugin call is a fresh Python process, and parsing the whole ~1 MB
+# map cost ~100 ms of every details call on an NVIDIA Shield just to read ONE record. The same
+# data is also written as small shards (by id modulo SHARDS); a lookup reads one ~15 KB file.
+# The full file stays the source of truth (reverse / scan queries still use it).
+# --------------------------------------------------------------------------- #
+SHARDS = 64
+_SHARD_CACHE = {}
+_IDX_READY = {}
+
+
+def _idx_dir():
+    return os.path.join(os.path.dirname(_cache_path()), "season_map_idx")
+
+
+def _idx_ready():
+    base = _idx_dir()
+    ready = _IDX_READY.get(base)
+    if ready is None:
+        try:
+            with open(os.path.join(base, "ready.json"), "r", encoding="utf-8") as fh:
+                ready = (json.load(fh) or {}).get("format") == FORMAT
+        except Exception:
+            ready = False
+        _IDX_READY[base] = ready
+    return ready
+
+
+def _shard_dict(kind, key):
+    """The shard dict holding `key` (kind: a=by_anilist, m=by_mal, t=tvdb_members), or None when
+    the index is unavailable (caller falls back to the full load)."""
+    if not _idx_ready():
+        return None
+    base = _idx_dir()
+    name = "%s%d" % (kind, int(key) % SHARDS)
+    ck = (base, name)
+    if ck not in _SHARD_CACHE:
+        try:
+            with open(os.path.join(base, name + ".json"), "r", encoding="utf-8") as fh:
+                _SHARD_CACHE[ck] = json.load(fh)
+        except FileNotFoundError:
+            _SHARD_CACHE[ck] = {}            # no record hashes to this shard
+        except Exception:
+            return None
+    return _SHARD_CACHE[ck]
+
+
+def _write_index(by_anilist, by_mal, tvdb_members):
+    """(Re)write every shard, then the ready marker LAST. Atomic per file, safe to race."""
+    base = _idx_dir()
+    try:
+        os.makedirs(base, exist_ok=True)
+        try:
+            os.remove(os.path.join(base, "ready.json"))
+        except OSError:
+            pass
+        buckets = {}
+        for kind, table in (("a", by_anilist), ("m", by_mal), ("t", tvdb_members)):
+            for key, rec in (table or {}).items():
+                try:
+                    name = "%s%d" % (kind, int(key) % SHARDS)
+                except (TypeError, ValueError):
+                    continue
+                buckets.setdefault(name, {})[key] = rec
+        for name, data in buckets.items():
+            tmp = os.path.join(base, "%s.json.tmp.%d" % (name, os.getpid()))
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, separators=(",", ":"))
+            os.replace(tmp, os.path.join(base, name + ".json"))
+        tmp = os.path.join(base, "ready.tmp.%d" % os.getpid())
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump({"format": FORMAT}, fh)
+        os.replace(tmp, os.path.join(base, "ready.json"))
+    except Exception as exc:
+        _log("season_map index not written: %s" % exc)
+    _SHARD_CACHE.clear()
+    _IDX_READY.pop(base, None)
+
+
+def _forward_rec(anilist_id, mal_id):
+    """by_anilist / by_mal record for an id (AniList first), via the shard when possible."""
+    for value, kind in ((anilist_id, "a"), (mal_id, "m")):
+        if value is None or not _intable(value):
+            continue
+        key = str(int(value))
+        shard = None if _LOADED else _shard_dict(kind, key)
+        if shard is None:
+            _load()
+            hit = (_BY_ANILIST if kind == "a" else _BY_MAL).get(key)
+        else:
+            hit = shard.get(key)
+        if hit:
+            return hit
+    return None
+
+
 def _load():
     global _LOADED, _BY_ANILIST, _BY_MAL, _TVDB_MEMBERS, _META
     if _LOADED:
@@ -199,6 +295,8 @@ def _load():
         _BY_MAL = raw.get("by_mal") or {}
         _TVDB_MEMBERS = raw.get("tvdb_members") or {}
         _META = raw.get("_meta") or {}
+        if _TVDB_MEMBERS and not _idx_ready():
+            _write_index(_BY_ANILIST, _BY_MAL, _TVDB_MEMBERS)   # first run after an update
     except FileNotFoundError:
         _BY_ANILIST, _BY_MAL, _TVDB_MEMBERS, _META = {}, {}, {}, {}
     except Exception as exc:
@@ -240,6 +338,7 @@ def _save(compact, sha):
     _TVDB_MEMBERS = payload["tvdb_members"]
     _META = payload["_meta"]
     _LOADED = True
+    _write_index(_BY_ANILIST, _BY_MAL, _TVDB_MEMBERS)
     _invalidate_reverse_indexes()
 
 
@@ -336,23 +435,17 @@ def available():
 
 def lookup(anilist_id=None, mal_id=None):
     """Return (tvdb_id, tvdb_season) for an AniList/MAL id, or (None, None)."""
-    _load()
-    for value, table in ((anilist_id, _BY_ANILIST), (mal_id, _BY_MAL)):
-        if value is not None and _intable(value):
-            hit = table.get(str(int(value)))
-            if hit:
-                return hit[0], hit[1]
+    hit = _forward_rec(anilist_id, mal_id)
+    if hit:
+        return hit[0], hit[1]
     return None, None
 
 
 def tmdb_lookup(anilist_id=None, mal_id=None):
     """Return (tmdb_tv_id, tmdb_season) for an AniList/MAL id, or (None, None)."""
-    _load()
-    for value, table in ((anilist_id, _BY_ANILIST), (mal_id, _BY_MAL)):
-        if value is not None and _intable(value):
-            hit = table.get(str(int(value)))
-            if hit and len(hit) >= 4:
-                return hit[2], hit[3]
+    hit = _forward_rec(anilist_id, mal_id)
+    if hit and len(hit) >= 4:
+        return hit[2], hit[3]
     return None, None
 
 
@@ -362,12 +455,9 @@ def anime_planet_title(anilist_id=None, mal_id=None):
     e.g. 're-zero-starting-life-in-another-world' -> 're zero starting life in
     another world'. Returns None when Fribb has no anime-planet id for the show.
     """
-    _load()
-    for value, table in ((anilist_id, _BY_ANILIST), (mal_id, _BY_MAL)):
-        if value is not None and _intable(value):
-            hit = table.get(str(int(value)))
-            if hit and len(hit) >= 5 and hit[4]:
-                return hit[4].replace("-", " ").strip()
+    hit = _forward_rec(anilist_id, mal_id)
+    if hit and len(hit) >= 5 and hit[4]:
+        return hit[4].replace("-", " ").strip()
     return None
 
 
@@ -409,11 +499,17 @@ def unlisted(tvdb_id):
 
 def members(tvdb_id):
     """Return franchise members for a TVDB series (see _member_dict for shape)."""
-    _load()
     if tvdb_id is None or not _intable(tvdb_id):
         return []
+    key = str(int(tvdb_id))
+    shard = None if _LOADED else _shard_dict("t", key)
+    if shard is None:
+        _load()
+        recs = _TVDB_MEMBERS.get(key)
+    else:
+        recs = shard.get(key)
     out = []
-    for rec in _TVDB_MEMBERS.get(str(int(tvdb_id))) or []:
+    for rec in recs or []:
         member = _member_dict(rec)
         if member is not None:
             out.append(member)
