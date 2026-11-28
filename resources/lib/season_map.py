@@ -390,6 +390,23 @@ def _member_dict(rec):
         return None
 
 
+def unlisted(tvdb_id):
+    """AniList/MAL ids Fribb maps to this TVDB series WITHOUT a season block (so they are not in
+    members()): e.g. Gintama's original 201-episode run, whose TVDB seasons 1-4 live inside one
+    AniList entry. [(anilist_id, mal_id), ...]. A scan of the reverse map -- only call it for the
+    rare franchise whose first listed season is not 1."""
+    _load()
+    if tvdb_id is None or not _intable(tvdb_id):
+        return []
+    tid = int(tvdb_id)
+    listed = {rec[1] for rec in (_TVDB_MEMBERS.get(str(tid)) or [])}
+    return [
+        (None, int(mal))
+        for mal, rec in (_BY_MAL or {}).items()
+        if rec and rec[0] == tid and int(mal) not in listed
+    ]
+
+
 def members(tvdb_id):
     """Return franchise members for a TVDB series (see _member_dict for shape)."""
     _load()

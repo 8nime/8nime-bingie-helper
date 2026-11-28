@@ -560,7 +560,7 @@ class InfoHandler:
             return [li] if li else []
         show_title = franchise_show_title(franchise, _title)
         items = []
-        for group in franchise:
+        for ordinal, group in enumerate(franchise, 1):
             season = group.get("season") or 1
             cour_media = group.get("media") or media
             if group.get("_tmdb_split"):
@@ -579,7 +579,9 @@ class InfoHandler:
                 show_title,
                 season_total,
                 season=season,
-                label=f"Season {season}",
+                # Shown as 1..N in air order: the TVDB number (kept in `season` for episode and
+                # provider mapping) skips values -- Bleach TYBW is TVDB season 17.
+                label=f"Season {ordinal}",
                 media=cour_media,
             )
             if li:

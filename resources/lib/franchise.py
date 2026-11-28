@@ -292,6 +292,43 @@ def _prequel_anchor(client, media, max_hops=6):
     return None
 
 
+def _prepend_unlisted(client, tvdb_id, result):
+    """Seasons the Fribb snapshot maps to this series without a season block, when the listed
+    seasons start above 1 (Gintama: the original run is missing, so the list began at Season 5).
+    Only runs for that rare shape, and costs one batched (disk-cached) media fetch."""
+    if not result or min(int(g.get("season") or 0) for g in result) <= 1:
+        return result
+    first_start = min(c["start_key"] for g in result for c in g["cours"])
+    try:
+        mals = [mal for _a, mal in season_map.unlisted(tvdb_id)]
+    except Exception:
+        return result
+    found = []
+    for mal in mals[:8]:
+        media = _fetch_media(client, mal_id=mal)
+        if (
+            media
+            and (media.get("format") or "").upper() in ("TV", "TV_SHORT")
+            and _aired(media)
+            and _start_sort_key(media) < first_start
+        ):
+            found.append(media)
+    if not found:
+        return result
+    found.sort(key=_start_sort_key)
+    lowest = min(int(g.get("season") or 0) for g in result)
+    # Seasons 1..lowest-1 are what the snapshot skipped; give the earliest unlisted runs those slots.
+    slots = list(range(1, lowest))
+    groups = []
+    for media, season in zip(found, slots):
+        cour = _cour_dict(media, season)
+        groups.append({
+            "season": season, "mal_id": cour["mal_id"], "media": media,
+            "episodes": cour["episodes"], "cours": [cour], "tmdb_id": None, "tmdb_season": None,
+        })
+    return groups + result
+
+
 def _append_viewed_cour(result, media):
     """Ensure the viewed entry shows as a season even when Fribb omits it.
 
@@ -346,7 +383,7 @@ def collect_tv_franchise(client, media):
         built = _fribb_cours(client, tvdb_id)
         if built:
             cours, complete = built
-            result = _group(cours)
+            result = _prepend_unlisted(client, tvdb_id, _group(cours))
 
     # Monolithic long-runner fallback: the TVDB path gave no real split, but TMDB
     # may divide the show into many seasons. Rebuild from TMDB when so.
