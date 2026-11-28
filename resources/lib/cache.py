@@ -62,6 +62,69 @@ class ApiCache:
 
         return None
 
+    # Stale-while-revalidate: an entry past its TTL but younger than this is still SHOWN
+    # immediately while the boot service refreshes it in the background. Opening Kodi after
+    # a few hours used to fire ~8 cold AniList requests at once during startup (2-7s each on
+    # a Shield); now the Home rows appear from the last cached copy.
+    STALE_MAX_AGE = 3 * 24 * 3600
+
+    def get_stale_entry(self, query, variables=None):
+        """(data, age_seconds) for any cached copy, fresh or expired; None when absent."""
+        key = self._key(query, variables)
+        payload = self._memory.get(key)
+        if payload is None:
+            path = self._path(key)
+            if not os.path.exists(path):
+                return None
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    payload = json.load(handle)
+            except Exception:
+                return None
+        return payload.get("data"), time.time() - (payload.get("ts") or 0)
+
+    def _refresh_dir(self):
+        return os.path.join(CACHE_DIR, "refresh")
+
+    def queue_refresh(self, query, variables, hook=None):
+        """Ask the boot service to re-fetch this query. One file per query (deduplicated)."""
+        try:
+            key = self._key(query, variables)
+            folder = self._refresh_dir()
+            os.makedirs(folder, exist_ok=True)
+            path = os.path.join(folder, key + ".json")
+            if os.path.exists(path):
+                return False
+            tmp = "%s.tmp.%d" % (path, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as handle:
+                handle.write(json.dumps({"q": query, "v": variables or {}, "hook": hook}))
+            os.replace(tmp, path)
+            return True
+        except Exception as exc:
+            xbmc.log(f"[AniListBingieHelper] queue_refresh failed: {exc}", xbmc.LOGDEBUG)
+            return False
+
+    def take_refresh_jobs(self, limit=1):
+        """Pop up to `limit` queued refresh jobs (each file is removed as it is taken)."""
+        folder = self._refresh_dir()
+        try:
+            names = sorted(n for n in os.listdir(folder) if n.endswith(".json"))
+        except OSError:
+            return []
+        jobs = []
+        for name in names[:limit]:
+            path = os.path.join(folder, name)
+            try:
+                with open(path, "r", encoding="utf-8") as handle:
+                    jobs.append(json.load(handle))
+            except Exception:
+                pass
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return jobs
+
     def get_stale(self, query, variables=None):
         """Return cached data even past TTL — used when API is rate-limited."""
         key = self._key(query, variables)

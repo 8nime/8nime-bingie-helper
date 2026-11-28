@@ -492,6 +492,13 @@ query ($idMal: Int, $id: Int, $type: MediaType) {
 """ % MEDIA_FIELDS.strip()
 
 
+def _swr_eligible(query):
+    """Content queries only. NEVER the viewer's own state (a stale list/viewer would show the
+    wrong account's data after a login, rating or logout), and never a mutation."""
+    q = query.lstrip()
+    return not q.startswith("mutation") and "MediaList" not in q and "Viewer" not in q
+
+
 def _annotate_tmdb_ids(result):
     """Resolve each browse item's skin-facing tmdb_id ONCE, when the page is fetched, and store
     it in the item (so it lands in the disk cache). Warm calls then never load the ~1 MB Fribb
@@ -508,6 +515,14 @@ def _annotate_tmdb_ids(result):
             media["_tmdb"] = str(tmdb) if tmdb is not None else str(mal)
     except Exception:
         pass  # purely an optimisation: build_item falls back to the lookup
+
+
+_annotate_tmdb_ids._swr_hook = "tmdb"
+_REFRESH_HOOKS = {"tmdb": _annotate_tmdb_ids}
+
+
+def take_refresh_jobs(limit=1):
+    return _CACHE.take_refresh_jobs(limit)
 
 
 def clear_user_state_caches():
@@ -602,11 +617,18 @@ class AniListClient:
             time.sleep(wait)
         _LAST_REQUEST_AT = time.time()
 
-    def _post(self, query, variables=None, use_cache=True, on_fresh=None):
-        cached = _CACHE.get(query, variables) if use_cache else None
+    def _post(self, query, variables=None, use_cache=True, on_fresh=None, force_refresh=False):
+        cached = _CACHE.get(query, variables) if (use_cache and not force_refresh) else None
         if cached is not None:
             perf.hit()
             return cached
+        if use_cache and not force_refresh and _swr_eligible(query):
+            entry = _CACHE.get_stale_entry(query, variables)
+            if isinstance(entry, tuple) and entry[0] is not None and entry[1] <= _CACHE.STALE_MAX_AGE:
+                # Stale-while-revalidate: show the last copy now, refresh in the background.
+                _CACHE.queue_refresh(query, variables, hook=getattr(on_fresh, "_swr_hook", None))
+                perf.stale()
+                return entry[0]
 
         payload = {"query": query}
         if variables:
@@ -1085,6 +1107,16 @@ class AniListClient:
         elif 0 < score <= 45:
             state["rating"] = "dislike"
         return state
+
+    def refresh_job(self, job):
+        """Re-fetch one queued query and store it. Returns True when the data changed."""
+        query, variables = job.get("q"), job.get("v") or {}
+        if not query:
+            return False
+        old = _CACHE.get_stale_entry(query, variables)
+        data = self._post(query, variables, force_refresh=True,
+                          on_fresh=_REFRESH_HOOKS.get(job.get("hook")))
+        return data is not None and (old is None or data != old[0])
 
     def _seed_entry(self, media_id, entry):
         """Write the viewer's list entry for a media straight into the MediaList cache

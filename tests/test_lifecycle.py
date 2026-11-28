@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """begin_call() must give a reused interpreter fresh-process semantics."""
+import pytest
 from resources.lib import api, lifecycle, perf, progress, resume
 
 
@@ -174,3 +175,90 @@ class TestPrecomputedTmdbId:
         assert media[0]["_tmdb"] == "31337"
         again, _ = client.browse({"type": "ANIME", "page": 1, "perpage": 20})     # served from cache
         assert again[0]["_tmdb"] == "31337"
+
+
+class TestStaleWhileRevalidate:
+    """Expired content is shown immediately and refreshed by the boot service; the viewer's own
+    state and mutations are never served stale."""
+
+    Q = "query { Page { media { id } } }"
+
+    def _client(self, monkeypatch, ttl=3600):
+        api._CACHE.clear_all()
+        api._CACHE._memory.clear()
+        api._CACHE.ttl = ttl
+        client = api.AniListClient()
+        monkeypatch.setattr(api, "_MIN_REQUEST_INTERVAL", 0)
+
+        class Net:
+            calls = 0
+
+            def post(self, *a, **k):
+                Net.calls += 1
+                raise RuntimeError("offline")      # _post falls back to the stale copy on failure
+
+        client._net = Net
+        client._session = Net()
+        return client
+
+    def teardown_method(self):
+        api._CACHE.ttl = 3600
+        api._CACHE.clear_all()
+
+    def test_expired_entry_is_served_immediately_and_a_refresh_is_queued(self, monkeypatch):
+        client = self._client(monkeypatch)
+        api._CACHE.set(self.Q, {"p": 1}, {"Page": {"media": [{"id": 1}]}})
+        api._CACHE.ttl = 0                                   # now "expired"
+        assert client._post(self.Q, {"p": 1}) == {"Page": {"media": [{"id": 1}]}}   # no network
+        assert client._net.calls == 0
+        jobs = api._CACHE.take_refresh_jobs(5)
+        assert len(jobs) == 1 and jobs[0]["q"] == self.Q and jobs[0]["v"] == {"p": 1}
+        assert api._CACHE.take_refresh_jobs(5) == []         # taken exactly once
+
+    def test_the_same_query_is_queued_only_once(self, monkeypatch):
+        client = self._client(monkeypatch)
+        api._CACHE.set(self.Q, {}, {"x": 1}); api._CACHE.ttl = 0
+        client._post(self.Q, {}); client._post(self.Q, {})
+        assert len(api._CACHE.take_refresh_jobs(5)) == 1
+
+    def test_viewer_state_and_mutations_are_never_served_stale(self, monkeypatch):
+        client = self._client(monkeypatch)
+        for q in ("query { MediaList(userId: 1) { id } }", "query { Viewer { id } }",
+                  "mutation { SaveMediaListEntry(mediaId: 1) { id } }"):
+            api._CACHE.set(q, {}, {"data": 1}); api._CACHE.ttl = 0
+            before = client._net.calls
+            client._post(q, {})
+            assert client._net.calls > before, q               # it went to the network, not the stale copy
+            api._CACHE.ttl = 3600
+        assert api._CACHE.take_refresh_jobs(5) == []
+
+    def test_too_old_entries_are_not_served(self, monkeypatch):
+        client = self._client(monkeypatch)
+        api._CACHE.set(self.Q, {}, {"x": 1}); api._CACHE.ttl = 0
+        api._CACHE._memory[api._CACHE._key(self.Q, {})]["ts"] -= 4 * 24 * 3600   # 4 days old
+        client._post(self.Q, {})
+        assert client._net.calls >= 1                          # too old: network attempted, not served stale
+
+    def test_refresh_job_refetches_stores_and_reports_change(self, monkeypatch):
+        client = self._client(monkeypatch)
+        api._CACHE.set(self.Q, {}, {"Page": {"media": [{"id": 1, "idMal": 5}]}}); api._CACHE.ttl = 0
+        monkeypatch.setattr(client, "_post", lambda q, v=None, **k: (_ for _ in ()).throw(AssertionError) if not k.get("force_refresh") else {"Page": {"media": [{"id": 2}]}})
+        assert client.refresh_job({"q": self.Q, "v": {}, "hook": None}) is True      # data differs -> changed
+        monkeypatch.setattr(client, "_post", lambda q, v=None, **k: {"Page": {"media": [{"id": 1, "idMal": 5}]}})
+        assert client.refresh_job({"q": self.Q, "v": {}, "hook": None}) is False     # same data -> unchanged
+
+    def test_service_processes_one_job_per_call_and_reports_change(self, monkeypatch):
+        import service
+        api._CACHE.clear_all()
+        api._CACHE.queue_refresh("query { A }", {}); api._CACHE.queue_refresh("query { B }", {})
+
+        class FakeClient:
+            seen = []
+
+            def refresh_job(self, job):
+                self.seen.append(job["q"]); return True
+
+        c = FakeClient()
+        assert service.process_one_refresh(c) is True and len(c.seen) == 1
+        assert service.process_one_refresh(c) is True and len(c.seen) == 2
+        assert service.process_one_refresh(c) is None         # queue drained
