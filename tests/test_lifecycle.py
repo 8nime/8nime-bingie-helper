@@ -281,3 +281,15 @@ def test_browse_items_seed_the_lean_media_cache_so_play_next_needs_no_request(mo
     media = client.get_media_lean(mal_id=5)            # what trakt_upnext calls
     assert media["episodes"] == 170 and media["id"] == 11
     assert "_tmdb" not in media                         # internal annotation is not leaked into the record
+
+
+def test_next_up_resolves_only_the_most_recent_entries_in_one_batch(monkeypatch):
+    from resources.lib import progress
+    api._MEDIA_CACHE.clear()
+    for i in range(1, 41):                                    # 40 tracked titles
+        progress.apply_anilist(1000 + i, 5000 + i, 3, total=12, updated_at=1000 + i)
+    client = api.AniListClient()
+    asked = {}
+    monkeypatch.setattr(client, "get_media_many", lambda ids: asked.setdefault("ids", list(ids)) and {})
+    client.next_up()
+    assert len(asked["ids"]) == api._NEXT_UP_MAX_CANDIDATES == 24

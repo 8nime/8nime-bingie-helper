@@ -17,6 +17,8 @@ _CACHE = get_api_cache()
 _MEDIA_CACHE = {}
 _FRANCHISE_CACHE = {}
 _SESSION = None
+# Continue Watching: how many recent progress/resume entries are resolved (see next_up).
+_NEXT_UP_MAX_CANDIDATES = 24
 
 
 def _requests():
@@ -1032,6 +1034,9 @@ class AniListClient:
                 # in-progress episode N -> completed up to N-1 (the seek resumes in N)
                 candidates.append((anilist_id, None, max(0, int(point.get("ep") or 1) - 1)))
 
+        # The row shows the most recent titles only. Batching ALL progress entries (~40) made one
+        # ~150KB request that took 6.9s on a Shield during a cold start; recency order is kept.
+        candidates = candidates[:_NEXT_UP_MAX_CANDIDATES]
         missing = [
             a for a, mal, _ in candidates
             if not (mal and int(mal) in _MEDIA_CACHE)
