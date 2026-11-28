@@ -88,6 +88,21 @@ def _refresh_views():
     xbmc.sleep(_REFRESH_SETTLE_MS)
 
 
+def _publish_local_state(client, mal_id):
+    """Put the title's local-first favourite / rating state on the Home window so the info dialog's
+    buttons update INSTANTLY (see IncludesDialogVideoInfo.xml), keyed by tmdb_id."""
+    try:
+        media = client.get_media_lean(mal_id=mal_id) or {}
+        tmdb = identity.to_tmdb_id(anilist_id=media.get("id"), mal_id=mal_id)
+        state = client.list_state(media["id"])
+        win = xbmcgui.Window(10000)
+        win.setProperty("8nime.LocalState.id", str(tmdb if tmdb is not None else mal_id))
+        win.setProperty("8nime.LocalState.OnMyList", "true" if state.get("planning") else "")
+        win.setProperty("8nime.LocalState.MyRating", state.get("rating") or "")
+    except Exception as exc:
+        xbmc.log("[8nime] publish local state failed: %s" % exc, xbmc.LOGWARNING)
+
+
 def sync_trakt_rating(args):
     sync_type = args.get("sync_type")
 
@@ -129,8 +144,11 @@ def sync_trakt_rating(args):
     # the views so the new state (My List row, favourite / like buttons) shows at once.
     ok, action = client.save_media_score(int(mal_id), sync_type)
     if ok:
-        bump_widget_reload()
-        xbmc.executebuiltin("Container.Refresh")
+        _publish_local_state(client, int(mal_id))
+        # The buttons now read the state published above, so nothing has to wait for the details
+        # loader. The global widget reload (My List row etc.) re-runs every widget and the loader
+        # (1-3s each on a Shield), so it is DEFERRED until the dialog has had time to settle.
+        xbmc.executebuiltin('AlarmClock(8nime_reload,"RunScript(plugin.video.8nime.bingie.helper,action=bump_reload)",00:12,silent)')
     perf.log_summary({"action": "rate:%s" % sync_type}, status="ok" if ok else "failed")
     if not ok:
         xbmcgui.Dialog().notification(
@@ -294,6 +312,9 @@ def main():
     if args.get("action") == "resumewatch":
         from resources.lib import resume
         resume.babysit(args.get("aid"), args.get("episode"), args.get("mal_id"))
+        return
+    if args.get("action") == "bump_reload":
+        bump_widget_reload()
         return
     if args.get("action") == "catfilter":
         category_filter(args)

@@ -204,3 +204,34 @@ class TestCategoryGenre:
         monkeypatch.setattr(sys, "argv", ["default.py", "action=catgenre", "path=plugin://x/?info=dir_tv"])
         default_mod.main()
         assert called.get("path") == "plugin://x/?info=dir_tv"
+
+
+class TestLocalFirstRatingAction:
+    def test_rating_publishes_the_state_for_the_buttons_and_defers_the_global_reload(self, monkeypatch):
+        import xbmcgui
+        calls = []
+        monkeypatch.setattr(default_mod.xbmc, "executebuiltin", lambda cmd, *a: calls.append(cmd))
+        props = {}
+        monkeypatch.setattr(xbmcgui.Window, "setProperty", lambda self, k, v: props.__setitem__(k, v))
+
+        class FakeClient:
+            def has_token(self): return True
+            def resolve_mal_id(self, params): return 21
+            def get_media_lean(self, mal_id=None, anilist_id=None): return {"id": 99, "idMal": 21}
+            def save_media_score(self, mal_id, sync_type): return True, sync_type
+            def list_state(self, media_id): return {"planning": True, "rating": "like"}
+
+        monkeypatch.setattr(default_mod, "AniListClient", FakeClient)
+        monkeypatch.setattr(default_mod.identity, "to_tmdb_id", lambda anilist_id=None, mal_id=None: 4242)
+        default_mod.sync_trakt_rating({"mal_id": "21", "sync_type": "like"})
+        assert props["8nime.LocalState.id"] == "4242"
+        assert props["8nime.LocalState.OnMyList"] == "true" and props["8nime.LocalState.MyRating"] == "like"
+        assert not any(c == "Container.Refresh" for c in calls)                     # no immediate full refresh
+        assert any("AlarmClock(8nime_reload" in c and "action=bump_reload" in c for c in calls)   # deferred instead
+
+    def test_bump_reload_action_is_dispatched(self, monkeypatch):
+        called = []
+        monkeypatch.setattr(default_mod, "bump_widget_reload", lambda: called.append(1))
+        monkeypatch.setattr(sys, "argv", ["default.py", "action=bump_reload"])
+        default_mod.main()
+        assert called == [1]
