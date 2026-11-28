@@ -262,3 +262,22 @@ class TestStaleWhileRevalidate:
         assert service.process_one_refresh(c) is True and len(c.seen) == 1
         assert service.process_one_refresh(c) is True and len(c.seen) == 2
         assert service.process_one_refresh(c) is None         # queue drained
+
+
+def test_browse_items_seed_the_lean_media_cache_so_play_next_needs_no_request(monkeypatch):
+    from resources.lib import identity
+    monkeypatch.setattr(identity, "to_tmdb_id", lambda anilist_id=None, mal_id=None: 1)
+    api._CACHE.clear_all()
+    api._MEDIA_CACHE.clear()
+    page = {"Page": {"media": [{"id": 11, "idMal": 5, "episodes": 170, "title": {"romaji": "BC"}}]}}
+    api._annotate_tmdb_ids(page)
+    client = api.AniListClient()
+
+    class Boom:
+        def post(self, *a, **k):
+            raise AssertionError("network hit")
+
+    client._session = Boom()
+    media = client.get_media_lean(mal_id=5)            # what trakt_upnext calls
+    assert media["episodes"] == 170 and media["id"] == 11
+    assert "_tmdb" not in media                         # internal annotation is not leaked into the record

@@ -513,8 +513,18 @@ def _annotate_tmdb_ids(result):
                 continue
             tmdb = identity.to_tmdb_id(anilist_id=media.get("id"), mal_id=mal)
             media["_tmdb"] = str(tmdb) if tmdb is not None else str(mal)
+            _seed_lean_media(media, mal)
     except Exception:
         pass  # purely an optimisation: build_item falls back to the lookup
+
+
+def _seed_lean_media(media, mal):
+    """A browse page's items carry exactly the fields of LEAN_MEDIA_QUERY (both use
+    MEDIA_FIELDS), so store each one under the lean-media cache key. Opening a title from a
+    row then needs NO request for the Play button (trakt_upnext reads get_media_lean): on a
+    Shield that lookup was 2 AniList requests / ~2.7s cold, for data we already held."""
+    lean = {k: v for k, v in media.items() if not k.startswith("_")}
+    _CACHE.set(LEAN_MEDIA_QUERY, {"type": "ANIME", "idMal": int(mal)}, {"Media": lean})
 
 
 _annotate_tmdb_ids._swr_hook = "tmdb"
