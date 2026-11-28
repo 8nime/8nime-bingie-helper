@@ -492,6 +492,24 @@ query ($idMal: Int, $id: Int, $type: MediaType) {
 """ % MEDIA_FIELDS.strip()
 
 
+def _annotate_tmdb_ids(result):
+    """Resolve each browse item's skin-facing tmdb_id ONCE, when the page is fetched, and store
+    it in the item (so it lands in the disk cache). Warm calls then never load the ~1 MB Fribb
+    season map just to read ids: that load was ~155ms of every plugin call on an NVIDIA Shield.
+    Ids in already-cached pages (no "_tmdb") are still resolved on demand by listitems."""
+    try:
+        from resources.lib import identity
+
+        for media in ((result.get("Page") or {}).get("media") or []):
+            mal = media.get("idMal")
+            if not mal or media.get("_tmdb"):
+                continue
+            tmdb = identity.to_tmdb_id(anilist_id=media.get("id"), mal_id=mal)
+            media["_tmdb"] = str(tmdb) if tmdb is not None else str(mal)
+    except Exception:
+        pass  # purely an optimisation: build_item falls back to the lookup
+
+
 def clear_user_state_caches():
     """Invalidate only the viewer's list state (MediaList entries + list collections).
 
@@ -682,7 +700,7 @@ class AniListClient:
             # status_not_in: null, but accepts [] and returns the full lineup.
             variables = dict(variables)
             variables["statusNotIn"] = [] if variables.get("season") else ["NOT_YET_RELEASED"]
-        data = self._post(query, variables)
+        data = self._post(query, variables, on_fresh=_annotate_tmdb_ids)
         if not data:
             return [], False
         page = data.get("Page") or {}

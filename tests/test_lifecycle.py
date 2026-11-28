@@ -107,3 +107,70 @@ def test_get_media_lean_prefers_cached_full_detail_else_one_small_request(monkey
                    {"Media": {"id": 2, "idMal": 99, "episodes": 12, "characters": {}}})
     assert client.get_media_lean(mal_id=99)["episodes"] == 12
     assert len(queries) == 1
+
+
+def test_flatten_seasons_is_read_once_per_process_not_per_item(monkeypatch):
+    """Per-item Addon() construction cost ~9ms each on a Shield; it must be memoised."""
+    from resources.lib import playback
+    calls = {"n": 0}
+    monkeypatch.setattr(playback, "_read_flatten_seasons", lambda: (calls.__setitem__("n", calls["n"] + 1), True)[1])
+    playback.reset_flatten_seasons_cache()
+    paths = [playback.browse_show_path(m) for m in range(1, 21)]
+    assert calls["n"] == 1
+    assert all("info=flatseasons" in p for p in paths)
+    playback.reset_flatten_seasons_cache()          # lifecycle.begin_call() does this between calls
+    playback.browse_show_path(1)
+    assert calls["n"] == 2
+
+
+
+class TestPrecomputedTmdbId:
+    """Browse items carry their resolved tmdb_id so warm calls never load the season map."""
+
+    def _page(self):
+        return {"Page": {"media": [{"id": 101, "idMal": 5}, {"id": 102, "idMal": 6}, {"id": 103, "idMal": None}]}}
+
+    def test_fetch_annotates_items_with_a_mal_id(self, monkeypatch):
+        from resources.lib import identity
+        monkeypatch.setattr(identity, "to_tmdb_id", lambda anilist_id=None, mal_id=None: 777 if mal_id == 5 else None)
+        page = self._page()
+        api._annotate_tmdb_ids(page)
+        m = page["Page"]["media"]
+        assert m[0]["_tmdb"] == "777"        # real mapped id
+        assert m[1]["_tmdb"] == "6"          # unmapped -> falls back to the mal id string, like _tmdb_id_str
+        assert "_tmdb" not in m[2]           # no mal id -> build_item skips it anyway
+
+    def test_build_item_uses_the_precomputed_id_without_touching_the_map(self, monkeypatch):
+        from resources.lib import identity, listitems
+        monkeypatch.setattr(identity, "to_tmdb_id", lambda **k: (_ for _ in ()).throw(AssertionError("season map touched")))
+        li = listitems.build_item({"id": 101, "idMal": 5, "format": "TV", "episodes": 12, "_tmdb": "777",
+                                   "title": {"romaji": "T"}, "coverImage": {"large": "http://x/p.jpg"}})
+        assert li.getProperty("tmdb_id") == "777"
+
+    def test_items_without_the_annotation_still_resolve_via_the_lookup(self, monkeypatch):
+        from resources.lib import identity, listitems
+        monkeypatch.setattr(identity, "to_tmdb_id", lambda anilist_id=None, mal_id=None: 4242)
+        li = listitems.build_item({"id": 101, "idMal": 5, "format": "TV", "episodes": 12,
+                                   "title": {"romaji": "T"}, "coverImage": {"large": "http://x/p.jpg"}})
+        assert li.getProperty("tmdb_id") == "4242"
+
+    def test_browse_stores_the_annotation_in_the_cache(self, monkeypatch):
+        from resources.lib import identity
+        monkeypatch.setattr(identity, "to_tmdb_id", lambda anilist_id=None, mal_id=None: 31337)
+        api._CACHE.clear_all()
+        client = api.AniListClient()
+        monkeypatch.setattr(api, "_MIN_REQUEST_INTERVAL", 0)
+
+        class Resp:
+            status_code = 200
+            headers = {}
+            text = ""
+
+            def json(self):
+                return {"data": {"Page": {"pageInfo": {"hasNextPage": False}, "media": [{"id": 1, "idMal": 9}]}}}
+
+        monkeypatch.setattr(client._session, "post", lambda *a, **k: Resp())
+        media, _ = client.browse({"type": "ANIME", "page": 1, "perpage": 20})
+        assert media[0]["_tmdb"] == "31337"
+        again, _ = client.browse({"type": "ANIME", "page": 1, "perpage": 20})     # served from cache
+        assert again[0]["_tmdb"] == "31337"

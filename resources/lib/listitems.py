@@ -105,7 +105,13 @@ def _build_art(media, is_movie):
 
 
 def _tmdb_id_str(media, mal_id):
-    """Skin-facing tmdb_id (real Fribb id or stable surrogate); falls back to mal."""
+    """Skin-facing tmdb_id (real Fribb id or stable surrogate); falls back to mal.
+
+    Uses the id resolved when the page was fetched ("_tmdb", see api._annotate_tmdb_ids) so a
+    warm call does not have to load the season map."""
+    pre = (media or {}).get("_tmdb")
+    if pre:
+        return pre
     tmdb_id = identity.to_tmdb_id(anilist_id=media.get("id") if media else None, mal_id=mal_id)
     return str(tmdb_id) if tmdb_id is not None else str(mal_id)
 

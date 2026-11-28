@@ -6,6 +6,7 @@ import xbmcaddon
 import xbmcgui
 import xbmcplugin
 
+from resources.lib import perf
 from resources.lib.api import (
     AniListClient,
     current_season_year,
@@ -253,12 +254,14 @@ class RouteHandler:
         for i in range(fetches):
             vars_i = dict(base)
             vars_i["page"] = (view_page - 1) * fetches + i + 1
-            page_media, has_next = self.client.browse(vars_i, trending=trending)
+            with perf.phase("fetch"):          # cache read (or network) + JSON parse
+                page_media, has_next = self.client.browse(vars_i, trending=trending)
             media.extend(page_media)
             if not has_next:
                 break
 
-        items = build_items(media)
+        with perf.phase("build"):              # Python + per-item xbmcgui ListItem calls
+            items = build_items(media)
         # &pager=true: the skin grid has no Next-Page folder (a folder click would open a
         # new window), so emit Previous / Next as plain tiles carrying the target page in
         # a property; the category window's onclick turns that into a page change. Both
@@ -273,7 +276,8 @@ class RouteHandler:
         if pager and has_next and items:
             entries.append(self._pager_entry("next", view_page + 1))
         if entries:
-            xbmcplugin.addDirectoryItems(self.handle, entries)
+            with perf.phase("hand_off"):       # xbmcplugin.addDirectoryItems -> Kodi
+                xbmcplugin.addDirectoryItems(self.handle, entries)
 
         if has_next and self._should_paginate():
             self._add_next_page()

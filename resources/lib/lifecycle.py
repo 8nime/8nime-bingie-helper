@@ -78,6 +78,9 @@ def _reset_modules():
                 func()
             except Exception:
                 pass
+    pb = sys.modules.get("resources.lib.playback")
+    if pb is not None and hasattr(pb, "reset_flatten_seasons_cache"):
+        pb.reset_flatten_seasons_cache()
     ws = sys.modules.get("resources.lib.window_state")
     if ws is not None:
         ws._fribb_kicked = False

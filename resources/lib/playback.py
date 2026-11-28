@@ -53,8 +53,28 @@ def is_addon_installed(addon_id):
     return bool(xbmc.getCondVisibility("System.HasAddon({0})".format(addon_id)))
 
 
+_FLATTEN_SEASONS = None   # per-process memo (see flatten_seasons_enabled)
+
+
 def flatten_seasons_enabled():
-    """Match TMDb Bingie Helper Player → Flatten seasons when installed."""
+    """Match TMDb Bingie Helper Player → Flatten seasons when installed.
+
+    Read ONCE per process: browse_show_path() runs for every list item, and each read
+    asks Kodi whether the add-on is installed and constructs an xbmcaddon.Addon (which loads
+    its settings) -- ~9ms per item on an NVIDIA Shield, i.e. ~180ms for one 20-item row.
+    The setting cannot change within a single plugin call."""
+    global _FLATTEN_SEASONS
+    if _FLATTEN_SEASONS is None:
+        _FLATTEN_SEASONS = _read_flatten_seasons()
+    return _FLATTEN_SEASONS
+
+
+def reset_flatten_seasons_cache():
+    global _FLATTEN_SEASONS
+    _FLATTEN_SEASONS = None
+
+
+def _read_flatten_seasons():
     if not is_addon_installed(TMDB_HELPER_ID):
         return False
     try:
