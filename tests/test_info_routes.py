@@ -824,3 +824,28 @@ class TestWnt2SeasonOffset:
         monkeypatch.setattr(h, "_franchise", lambda m=None: split)
         # Absolute numbering -> season-aware matching N/A; let number-only handle it.
         assert h._wnt2_season_offset(21, {}) == (1, 0)
+
+
+class TestTmdbAbsoluteEpisodes:
+    """A long-runner AniList keeps as one entry, split by TMDB into seasons: names map by absolute
+    number, but only when a whole prefix of TMDB's seasons adds up to the AniList count."""
+
+    def _handler(self):
+        return InfoHandler(1, {"info": "episodes"})
+
+    def _patch(self, monkeypatch, counts):
+        seasons = [{"season_number": i + 1, "episode_count": c} for i, c in enumerate(counts)]
+        monkeypatch.setattr(info_routes.tmdb, "aired_seasons", lambda tid: seasons)
+        monkeypatch.setattr(
+            info_routes.tmdb, "episode_stills",
+            lambda tid, s, size="w300": {n: {"name": "s%d-e%d" % (s, n)} for n in range(1, counts[s - 1] + 1)},
+        )
+
+    def test_maps_prefix_of_seasons_by_absolute_number(self, monkeypatch):
+        self._patch(monkeypatch, [3, 2, 4, 9])      # 3+2 = 5 == AniList total
+        out = self._handler()._tmdb_absolute_episodes(1, 5)
+        assert [out[i]["name"] for i in range(1, 6)] == ["s1-e1", "s1-e2", "s1-e3", "s2-e1", "s2-e2"]
+
+    def test_untrusted_when_counts_do_not_add_up(self, monkeypatch):
+        self._patch(monkeypatch, [3, 4])
+        assert self._handler()._tmdb_absolute_episodes(1, 5) == {}

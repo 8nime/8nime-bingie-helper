@@ -311,6 +311,31 @@ class InfoHandler:
         debuglog.dbg("_franchise DONE mal=%s cours=%s in %.2fs" % (media.get("idMal"), len(list(iter_cours(result))) if result else 0, _t.time() - _s))
         return result
 
+    def _tmdb_absolute_episodes(self, tmdb_id, total):
+        """TMDB names/stills for a long-runner AniList keeps as ONE entry while TMDB splits it into
+        several seasons (Gintama's 201 episodes = TMDB seasons 1-4), keyed by ABSOLUTE number.
+        Only used when a whole prefix of TMDB's regular seasons adds up to exactly the AniList
+        episode count -- otherwise the numbering can't be trusted and titles stay blank."""
+        try:
+            seasons = sorted(tmdb.aired_seasons(tmdb_id), key=lambda x: x.get("season_number") or 0)
+            running, picked = 0, []
+            for season in seasons:
+                running += int(season.get("episode_count") or 0)
+                picked.append(season)
+                if running == int(total):
+                    break
+            if running != int(total):
+                return {}
+            out, offset = {}, 0
+            for season in picked:
+                for num, meta in tmdb.episode_stills(tmdb_id, season["season_number"]).items():
+                    out[offset + num] = meta
+                offset += int(season.get("episode_count") or 0)
+            return out
+        except Exception as exc:
+            debuglog.dbg("tmdb absolute episodes failed tmdb=%s: %s" % (tmdb_id, exc))
+            return {}
+
     def _build_episode_list(
         self, media, mal_id=None, season=1, show_title=None, season_offset=0,
         suppress=False, tmdb_id=None, tmdb_season=None,
@@ -360,6 +385,9 @@ class InfoHandler:
             except Exception as exc:
                 debuglog.dbg("episode_stills failed tmdb=%s s=%s: %s" % (tmdb_id, tmdb_season, exc))
                 tmdb_eps = {}
+
+        if tmdb_id and not tmdb_season and not tmdb_eps and franchise.is_monolith(total):
+            tmdb_eps = self._tmdb_absolute_episodes(tmdb_id, total)
 
         # AniList streamingEpisodes fallback: numbered per SEASON (restarting each
         # season) with the season's full listing stapled onto every cour. Pick the
