@@ -12,11 +12,16 @@ ADDON = xbmcaddon.Addon()
 TMDB_HELPER_ID = "plugin.video.tmdb.bingie.helper"
 
 PLAYBACK_OTAKU = "otaku"
+PLAYBACK_OTAKU_TESTING = "otaku_testing"
+# Otaku and its "Testing" fork share the same plugin:// routes (play/, play_movie/,
+# animes/), so every Otaku code path applies to both.
+OTAKU_FAMILY = (PLAYBACK_OTAKU, PLAYBACK_OTAKU_TESTING)
 PLAYBACK_WATCHNIXTOONS2 = "watchnixtoons2"
 PLAYBACK_FANIME_F = "fanime_f"
 
 PLUGIN_IDS = {
     PLAYBACK_OTAKU: "plugin.video.otaku",
+    PLAYBACK_OTAKU_TESTING: "plugin.video.otaku.testing",
     PLAYBACK_WATCHNIXTOONS2: "plugin.video.watchnixtoons2",
     # Real addon id is plugin.video.fanimef (FANime F, OldManJax/animaniac repo) —
     # NOT plugin.video.fanime_f, which never existed and dead-ended every click.
@@ -24,11 +29,9 @@ PLUGIN_IDS = {
 }
 
 
-# Default to WatchNixtoons2: it (and Fanime) resolve episodes + movies +
-# specials directly, whereas Otaku's free sources are broken upstream. This
-# matches the settings.xml <default>. The setting still wins when the user picks
-# a provider via Change provider.
-_DEFAULT_PLAYBACK = PLAYBACK_WATCHNIXTOONS2
+# Default to Otaku. This matches the settings.xml <default>. The setting still
+# wins when the user picks a provider via Change provider.
+_DEFAULT_PLAYBACK = PLAYBACK_OTAKU
 
 
 def get_playback_plugin():
@@ -124,7 +127,7 @@ def play_movie_path(media, title=None):
     plugin = get_playback_plugin()
     key = get_playback_key()
 
-    if key == PLAYBACK_OTAKU:
+    if key in OTAKU_FAMILY:
         if mal_id:
             return f"plugin://{plugin}/play_movie/{mal_id}/"
         return None
@@ -145,7 +148,7 @@ def play_episode_path(mal_id, episode, title=None, is_movie=False):
     plugin = get_playback_plugin()
     key = get_playback_key()
 
-    if key == PLAYBACK_OTAKU:
+    if key in OTAKU_FAMILY:
         if is_movie and mal_id:
             return f"plugin://{plugin}/play_movie/{mal_id}/"
         if mal_id and episode:
@@ -192,7 +195,7 @@ def resolve_play_path(media=None, mal_id=None, episode=None, title=None, is_movi
     if episode:
         return play_episode_path(mal_id, episode, title=title, is_movie=False)
 
-    if mal_id and get_playback_key() == PLAYBACK_OTAKU:
+    if mal_id and get_playback_key() in OTAKU_FAMILY:
         return f"plugin://{get_playback_plugin()}/animes/{mal_id}/"
 
     if title and get_playback_key() == PLAYBACK_WATCHNIXTOONS2:

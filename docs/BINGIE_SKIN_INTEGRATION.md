@@ -246,7 +246,7 @@ Rows are data-driven via `script.skinshortcuts` DATA files (`shortcuts/*.DATA.xm
 > **8nime divergence:** the genre widget *variable names* are inherited generic Bingie names (`CrimeTVShows`, `WarPoliticsTVShows`, `AnimeMovies`…) but their `with_genres` values are remapped to **anime genres**. e.g. `CrimeTVShows→Psychological`, `WarPoliticsTVShows→Mecha`, `FamilyTVShows→Slice of Life`, `AnimeMovies→Supernatural`, `WesternTVShows→Sports`, `AnimationTVShows→Adventure`, `DocumentaryMovies→Music`. All genre paths share:
 > `info=discover&sort_by=popularity.desc&tmdb_type=<type>&with_genres=<genre>&with_id=False&widget=true&reload=…`
 
-The 15 picker genres: Action, Adventure, Comedy, Drama, Fantasy, Romance, Sci-Fi, Horror, Mystery, Thriller, Slice of Life, Mecha, Psychological, Supernatural, Sports.
+The 16 picker genres: Action, Adventure, Comedy, Drama, Fantasy, Romance, Sci-Fi, Horror, Mystery, Thriller, Slice of Life, Mecha, Psychological, Supernatural, Sports, Ecchi.
 
 ---
 
@@ -522,7 +522,7 @@ All on `Window(Home)` unless noted `Window.Property` (dialog-scope).
 |---|---|---|---|
 | `anilist_login` | action | — | runs Otaku AniList login (`plugin://plugin.video.otaku/watchlist_login/anilist?auth_dialog=true`); token is shared via Otaku |
 | `title_language` | string | `english` | `romaji`/`english` title shown in items |
-| `playback_plugin` | string | `watchnixtoons2` | default player: `otaku`/`watchnixtoons2`/`fanime_f` |
+| `playback_plugin` | string | `otaku` | default player: `otaku`/`otaku_testing`/`watchnixtoons2`/`fanime_f` |
 | `clear_cache` / `clear_expired_cache` | action | — | manual AniList cache invalidation (1 h TTL) |
 
 ### 10.3 Stock provider settings worth mirroring

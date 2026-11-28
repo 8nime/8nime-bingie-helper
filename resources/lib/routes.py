@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import os
 from urllib.parse import quote, urlencode
 
 import xbmcaddon
@@ -95,6 +96,8 @@ TMDB_GENRE_MAP = {
 # merging consecutive AniList pages (view_size > 50), but every current browse
 # uses a single 50-item page so next-page stays a single fast round trip.
 _ANILIST_PER_PAGE = 50
+# Default row size for widget=true requests (see RouteHandler._limit).
+_WIDGET_LIMIT = 20
 
 INFO_ROUTES = {
     "details": "details",
@@ -187,10 +190,14 @@ class RouteHandler:
         return self.params.get("nextpage", "").lower() != "false"
 
     def _limit(self):
+        # Home/info widget rows show ~a screen of posters; fetching, building and
+        # handing Kodi 50 ListItems per row was most of Home's load time. An explicit
+        # &limit= from the skin still wins; full-window browses keep 50.
+        default = _WIDGET_LIMIT if self.is_widget else 50
         try:
-            return int(self.params.get("limit", 50))
+            return int(self.params.get("limit", default))
         except (TypeError, ValueError):
-            return 50
+            return default
 
     def _season_vars(self, which="this"):
         if which == "next":
@@ -232,12 +239,15 @@ class RouteHandler:
         # AniList hard-caps perPage at 50, so a larger displayed page (e.g. 100 for
         # category browses) is assembled by merging consecutive AniList pages. With
         # the default view_size (<=50) this is one fetch, identical to before.
-        view_size = int(view_size or self._limit())
+        view_size = max(1, int(view_size or self._limit()))
         fetches = max(1, -(-view_size // _ANILIST_PER_PAGE))  # ceil(view_size / 50)
         view_page = self._page()
         base = dict(variables)
         base.setdefault("isAdult", False)
-        base["perpage"] = _ANILIST_PER_PAGE
+        # One fetch only needs view_size items: ask AniList for exactly that (the page
+        # index stays consistent because view_size is fixed for a given view). Multi-
+        # fetch views (e.g. 100 = 2 x 50) keep AniList's max page size.
+        base["perpage"] = view_size if fetches == 1 else _ANILIST_PER_PAGE
 
         media, has_next = [], False
         for i in range(fetches):
@@ -249,8 +259,21 @@ class RouteHandler:
                 break
 
         items = build_items(media)
+        # &pager=true: the skin grid has no Next-Page folder (a folder click would open a
+        # new window), so emit Previous / Next as plain tiles carrying the target page in
+        # a property; the category window's onclick turns that into a page change. Both
+        # sit at the END (Previous, then Next) so item #1 of every page is a real result:
+        # focus returns to the top of the results after each page change.
+        pager = self.params.get("pager", "").lower() == "true"
+        entries = []
         if items:
-            xbmcplugin.addDirectoryItems(self.handle, self._directory_entries(items))
+            entries.extend(self._directory_entries(items))
+        if pager and view_page > 1:
+            entries.append(self._pager_entry("prev", view_page - 1))
+        if pager and has_next and items:
+            entries.append(self._pager_entry("next", view_page + 1))
+        if entries:
+            xbmcplugin.addDirectoryItems(self.handle, entries)
 
         if has_next and self._should_paginate():
             self._add_next_page()
@@ -261,6 +284,21 @@ class RouteHandler:
         # empty listing -- the "next page gets stuck" symptom.
         xbmcplugin.endOfDirectory(self.handle, cacheToDisc=False)
         return True
+
+    @staticmethod
+    def _pager_entry(kind, page):
+        label = ("Next page  \u203a  %d" if kind == "next" else "\u2039  Previous page  %d") % page
+        li = xbmcgui.ListItem(label=label)
+        # Poster-shaped arrow tiles shipped with the addon (rendered by
+        # skin8nime-tools/render_pager_icons.py) instead of Kodi's stock folder icon.
+        art = os.path.join(ADDON.getAddonInfo("path"), "resources", "media", "pager_%s.png" % kind)
+        li.setArt({"poster": art, "thumb": art, "icon": art, "landscape": art, "fanart": ""})
+        li.setProperty("pager", kind)
+        li.setProperty("pager_page", str(page))
+        # Unique path per tile: after a page change Kodi re-selects the item whose path
+        # matches the previously focused one. A shared path made focus jump to a pager
+        # tile at the end of the new page instead of returning to the top.
+        return (f"{PLUGIN_URL}/?info=pager&kind={kind}&to={page}", li, False)
 
     def _add_next_page(self):
         nxt = dict(self.params)
@@ -373,7 +411,12 @@ class RouteHandler:
             if genre:
                 variables["includedGenres"] = [genre]
         sort_by = self.params.get("sort_by", "popularity.desc")
-        if "score" in sort_by or "vote" in sort_by:
+        if "release_date" in sort_by or "air_date" in sort_by:
+            # "Latest": newest start date first (TMDb-style sort_by key). Unreleased
+            # titles are already excluded by browse(); popularity breaks date ties.
+            variables["sort"] = (["START_DATE"] if sort_by.endswith(".asc")
+                                 else ["START_DATE_DESC"]) + ["POPULARITY_DESC"]
+        elif "score" in sort_by or "vote" in sort_by:
             variables["sort"] = ["SCORE_DESC", "POPULARITY_DESC"]
         else:
             variables["sort"] = ["POPULARITY_DESC", "SCORE_DESC"]
@@ -465,6 +508,13 @@ class RouteHandler:
         "trending": "TRENDING_DESC",
     }
 
+    def _apply_genre(self, variables):
+        """Honour the side-rail Genre selector (&genre=Name) on a category browse."""
+        genre = (self.params.get("genre") or "").strip()
+        if genre:
+            variables["includedGenres"] = [genre]
+        return variables
+
     def _browse_sort(self, has_search=False):
         """AniList sort for a category browse, honouring an explicit &sort=.
 
@@ -493,6 +543,7 @@ class RouteHandler:
         variables["sort"] = self._browse_sort(has_search=bool(search))
         if search:
             variables["search"] = search
+        self._apply_genre(variables)
         return self._browse(variables, trending=False)
 
     def dir_ova(self):
@@ -505,6 +556,7 @@ class RouteHandler:
         }
         if search:
             variables["search"] = search
+        self._apply_genre(variables)
         return self._browse(variables, trending=False)
 
     def dir_stub(self, info):

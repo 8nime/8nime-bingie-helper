@@ -584,6 +584,7 @@ class TestSaveMediaScoreFavorites:
         entries = [{"id": 555, "media": {"id": 99}}] if on_list else [{"id": 7, "media": {"id": 7}}]
         client._list_entries = MagicMock(return_value=entries)
         client._post = MagicMock(return_value=post_result)
+        client._seed_entry = MagicMock()  # cache seeding is covered by TestEntrySeeding
         return client
 
     def test_favorites_adds_when_absent(self, client):
@@ -620,6 +621,7 @@ class TestSaveMediaScoreFavorites:
         client.get_media = MagicMock(return_value={"id": 99, "format": "TV"})
         client._entry_id = MagicMock(return_value=777)
         client._post = MagicMock(return_value={"DeleteMediaListEntry": {"deleted": True}})
+        client._seed_entry = MagicMock()
         ok, action = client.save_media_score(40748, "reset")
         assert (ok, action) == (True, "reset")
         assert "DeleteMediaListEntry(id:" in client._post.call_args[0][0]
@@ -644,6 +646,7 @@ class TestSaveMediaScoreRating:
         entry = {"id": 5, "status": existing_status, "score": 0} if existing_status else None
         client._entry = MagicMock(return_value=entry)
         client._post = MagicMock(return_value={"SaveMediaListEntry": {"id": 5, "score": 85}})
+        client._seed_entry = MagicMock()
         return client
 
     def test_like_preserves_existing_planning_status(self, client):
@@ -666,6 +669,53 @@ class TestSaveMediaScoreRating:
         ok, action = c.save_media_score(40748, "dislike")
         assert (ok, action) == (True, "dislike")
         assert c._post.call_args[0][1] == {"mediaId": 99, "score": 25.0, "status": "CURRENT"}
+
+
+class TestEntrySeeding:
+    """A list mutation must invalidate ONLY the viewer's list state and seed the result,
+    so the refreshed detail needs no extra round trips (and nothing else is re-fetched)."""
+
+    def test_rating_clears_only_user_state_and_seeds_entry(self, client, monkeypatch):
+        from resources.lib import api as api_mod
+        cleared = []
+        monkeypatch.setattr(api_mod, "clear_user_state_caches", lambda: cleared.append(1))
+        monkeypatch.setattr(api_mod, "clear_all_caches", lambda *a, **k: (_ for _ in ()).throw(AssertionError("full wipe")))
+        client.has_token = MagicMock(return_value=True)
+        client.get_media = MagicMock(return_value={"id": 99, "format": "TV"})
+        client._entry = MagicMock(return_value=None)
+        saved = {"id": 5, "status": "CURRENT", "progress": 0, "score": 85}
+        client._post = MagicMock(return_value={"SaveMediaListEntry": saved})
+        client._seed_entry = MagicMock()
+        assert client.save_media_score(40748, "like") == (True, "like")
+        assert cleared == [1]
+        client._seed_entry.assert_called_once_with(99, saved)
+
+    def test_seeded_entry_makes_list_state_a_cache_hit(self, client, monkeypatch):
+        from resources.lib import api as api_mod
+        api_mod._CACHE.clear_all()
+        client.has_token = MagicMock(return_value=True)
+        posts = []
+
+        def fake_post(query, variables=None, use_cache=True, on_fresh=None):
+            posts.append(query)
+            if "Viewer" in query:
+                return {"Viewer": {"id": 7}}
+            return api_mod._CACHE.get(query, variables)
+
+        client._post = fake_post
+        client._seed_entry(99, {"id": 5, "status": "PLANNING", "progress": 0, "score": 85})
+        state = client.list_state(99)
+        assert state == {"planning": True, "rating": "like"}
+
+    def test_user_state_cache_keys_are_prefixed_and_selectively_cleared(self):
+        from resources.lib import api as api_mod
+        c = api_mod._CACHE
+        c.clear_all()
+        c.set("query { MediaList(userId: 1) { id } }", {"a": 1}, {"MediaList": None})
+        c.set("query { Page { media { id } } }", {"a": 1}, {"Page": {}})
+        c.clear_user_state()
+        assert c.get("query { MediaList(userId: 1) { id } }", {"a": 1}) is None
+        assert c.get("query { Page { media { id } } }", {"a": 1}) == {"Page": {}}
 
 
 class TestSyncProgress:
@@ -750,9 +800,9 @@ class TestNextUp:
         from resources.lib import progress
         progress.apply_anilist(70, 7, 4, total=26, updated_at=200)   # in progress
         progress.apply_anilist(90, 9, 12, total=12, updated_at=300)  # caught up -> dropped
-        media = {7: self._media(7, 26), 9: self._media(9, 12)}
-        monkeypatch.setattr(client, "get_media",
-                            lambda mal_id=None, anilist_id=None: media.get(mal_id))
+        media = {70: self._media(7, 26), 90: self._media(9, 12)}
+        monkeypatch.setattr(client, "get_media_many",
+                            lambda ids: {int(i): media[int(i)] for i in ids if int(i) in media})
         items = client.next_up()
         mals = [m["idMal"] for m in items]
         assert 7 in mals and 9 not in mals
@@ -762,8 +812,8 @@ class TestNextUp:
         from resources.lib import resume
         resume.set_point(303, 5, 600.0, 1400.0)  # started ep5, nothing finished
         media = {303: {"id": 303, "idMal": 33, "episodes": 24, "title": {}}}
-        monkeypatch.setattr(client, "get_media",
-                            lambda mal_id=None, anilist_id=None: media.get(anilist_id))
+        monkeypatch.setattr(client, "get_media_many",
+                            lambda ids: {int(i): media[int(i)] for i in ids if int(i) in media})
         items = client.next_up()
         assert [m["idMal"] for m in items] == [33]
         assert items[0]["_progress"] == 4  # mid ep5 -> completed up to 4
@@ -772,9 +822,9 @@ class TestNextUp:
         from resources.lib import progress, resume
         progress.apply_anilist(50, 5, 3, total=26, updated_at=100)
         resume.set_point(50, 8, 100.0, 1400.0)  # same AniList id also has a resume point
-        media = {5: self._media(5, 26), 50: self._media(5, 26)}
-        monkeypatch.setattr(client, "get_media",
-                            lambda mal_id=None, anilist_id=None: media.get(mal_id) or media.get(anilist_id))
+        media = {50: self._media(5, 26)}
+        monkeypatch.setattr(client, "get_media_many",
+                            lambda ids: {int(i): media[int(i)] for i in ids if int(i) in media})
         items = client.next_up()
         assert [m["idMal"] for m in items].count(5) == 1  # deduped by mal_id
         assert items[0]["_progress"] == 3  # progress tier wins

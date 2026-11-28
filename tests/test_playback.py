@@ -18,14 +18,20 @@ class TestProviderIds:
 
 
 class TestDefaultProvider:
-    def test_empty_setting_defaults_to_watchnixtoons2(self):
+    def test_empty_setting_defaults_to_otaku(self):
         with patch.object(playback.ADDON, "getSetting", return_value=""):
-            assert playback.get_playback_key() == playback.PLAYBACK_WATCHNIXTOONS2
-            assert playback.get_playback_plugin() == "plugin.video.watchnixtoons2"
+            assert playback.get_playback_key() == playback.PLAYBACK_OTAKU
+            assert playback.get_playback_plugin() == "plugin.video.otaku"
 
-    def test_invalid_setting_falls_back_to_watchnixtoons2(self):
+    def test_invalid_setting_falls_back_to_otaku(self):
         with patch.object(playback.ADDON, "getSetting", return_value="bogus"):
-            assert playback.get_playback_key() == playback.PLAYBACK_WATCHNIXTOONS2
+            assert playback.get_playback_key() == playback.PLAYBACK_OTAKU
+
+    def test_otaku_testing_uses_otaku_routes(self):
+        assert playback.PLUGIN_IDS[playback.PLAYBACK_OTAKU_TESTING] == "plugin.video.otaku.testing"
+        with patch.object(playback.ADDON, "getSetting", return_value="otaku_testing"):
+            assert playback.play_episode_path(21, 3) == "plugin://plugin.video.otaku.testing/play/21/3"
+            assert playback.play_movie_path({"idMal": 199}) == "plugin://plugin.video.otaku.testing/play_movie/199/"
 
     def test_explicit_setting_wins(self):
         with patch.object(playback.ADDON, "getSetting", return_value="fanime_f"):

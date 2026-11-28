@@ -88,6 +88,10 @@ msgctxt "#32035"
 msgid "Fanime F"
 msgstr "Fanime F"
 
+msgctxt "#32036"
+msgid "Otaku Testing"
+msgstr "Otaku Testing"
+
 msgctxt "#32060"
 msgid "Advanced"
 msgstr "Advanced"

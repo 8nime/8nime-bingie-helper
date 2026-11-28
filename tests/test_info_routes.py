@@ -45,6 +45,11 @@ class FakeClient:
         return self._media.get("idMal")
 
     def get_media(self, mal_id=None, anilist_id=None):
+        self.full_fetches = getattr(self, "full_fetches", 0) + 1
+        return self._media
+
+    def get_media_lean(self, mal_id=None, anilist_id=None):
+        self.lean_fetches = getattr(self, "lean_fetches", 0) + 1
         return self._media
 
     def has_token(self):
@@ -537,6 +542,36 @@ class TestSharedTmdbSeason:
 
 
 class TestTraktUpNext:
+    def test_fast_paths_use_lean_media_only(self, monkeypatch, captured):
+        # In-progress title: the Play button must not pull the heavy detail record.
+        progress.apply_anilist(101922, 40748, 4, total=26)
+        h = InfoHandler(1, {"info": "trakt_upnext", "mal_id": "40748"})
+        h.client = FakeClient(_media())
+        monkeypatch.setattr(h, "_franchise", lambda m=None: pytest.fail("franchise built"))
+        h.trakt_upnext()
+        assert getattr(h.client, "lean_fetches", 0) == 1
+        assert getattr(h.client, "full_fetches", 0) == 0
+
+    def test_unmapped_franchise_upgrades_to_full_media(self, monkeypatch, captured):
+        # No Fribb mapping -> the PREQUEL walk needs relations -> only the full record has them.
+        monkeypatch.setattr(season_map, "lookup", lambda *a, **k: (None, None))
+        h = InfoHandler(1, {"info": "trakt_upnext", "mal_id": "40748"})
+        h.client = FakeClient(_media())
+        monkeypatch.setattr(h, "_franchise", lambda m=None: [])
+        h.trakt_upnext()
+        assert h.client.lean_fetches == 1
+        assert h.client.full_fetches == 1
+
+    def test_mapped_franchise_stays_on_lean_media(self, monkeypatch, captured):
+        # Fribb knows the show -> the franchise builds from the lean record: no heavy fetch.
+        monkeypatch.setattr(season_map, "lookup", lambda *a, **k: (371310, 1))
+        h = InfoHandler(1, {"info": "trakt_upnext", "mal_id": "40748"})
+        h.client = FakeClient(_media())
+        monkeypatch.setattr(h, "_franchise", lambda m=None: [])
+        h.trakt_upnext()
+        assert h.client.lean_fetches == 1
+        assert getattr(h.client, "full_fetches", 0) == 0
+
     # _media() has AniList id 101922 / idMal 40748. Progress now lives in the unified
     # store keyed by AniList id, so tests seed it via progress.apply_anilist(...).
     def test_targets_next_unwatched_episode(self, monkeypatch, captured):

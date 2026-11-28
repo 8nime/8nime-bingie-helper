@@ -27,9 +27,16 @@ class ApiCache:
         if not xbmcvfs.exists(CACHE_DIR):
             xbmcvfs.mkdirs(CACHE_DIR)
 
+    # Entries describing the VIEWER's own list state (MediaList / MediaListCollection)
+    # carry this key prefix, so a list mutation can drop exactly those -- by filename,
+    # without reading any file -- instead of nuking every cached browse/detail
+    # response (which made each rating re-fetch the whole UI on a slow device).
+    USER_PREFIX = "u-"
+
     def _key(self, query, variables):
         raw = json.dumps({"q": query, "v": variables or {}}, sort_keys=True, default=str)
-        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()
+        return (self.USER_PREFIX + digest) if "MediaList" in query else digest
 
     def _path(self, key):
         return os.path.join(CACHE_DIR, f"{key}.json")
@@ -137,6 +144,20 @@ class ApiCache:
                         pass
         except Exception as exc:
             xbmc.log(f"[AniListBingieHelper] Cache expiry cleanup failed: {exc}", xbmc.LOGDEBUG)
+        return removed
+
+    def clear_user_state(self):
+        """Drop only the viewer's list-state entries (memory + disk). Returns files removed."""
+        for key in [k for k in self._memory if k.startswith(self.USER_PREFIX)]:
+            self._memory.pop(key, None)
+        removed = 0
+        try:
+            for name in xbmcvfs.listdir(CACHE_DIR)[1]:
+                if name.startswith(self.USER_PREFIX) and name.endswith(".json"):
+                    if xbmcvfs.delete(os.path.join(CACHE_DIR, name)):
+                        removed += 1
+        except Exception as exc:
+            xbmc.log(f"[AniListBingieHelper] User-state cache clear failed: {exc}", xbmc.LOGERROR)
         return removed
 
     def clear_all(self):

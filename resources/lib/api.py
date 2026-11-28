@@ -9,6 +9,7 @@ import xbmcaddon
 
 from resources.lib.auth import get_anilist_token, has_anilist_token
 from resources.lib import resume, progress as progress_store
+from resources.lib import perf
 from resources.lib.cache import ApiCache, get_api_cache
 from resources.lib.constants import ANILIST_API
 
@@ -16,6 +17,7 @@ ADDON = xbmcaddon.Addon()
 _CACHE = get_api_cache()
 _MEDIA_CACHE = {}
 _FRANCHISE_CACHE = {}
+_SESSION = None
 _MIN_REQUEST_INTERVAL = 0.35
 _LAST_REQUEST_AT = 0.0
 # Seconds before an AniList HTTP request is abandoned.
@@ -458,6 +460,40 @@ query ($userId: Int, $mediaId: Int) {
 """
 
 
+# The detail query plus the viewer's own list entry in the SAME round trip. Opening a
+# title used to issue Media, then (needing media.id from it) MediaList: two sequential
+# requests + the throttle gap. The entry is seeded into the MediaList cache slot (see
+# AniListClient.get_media) so everything downstream behaves as before.
+_DETAIL_ANCHOR = "        hashtag\n"
+assert _DETAIL_ANCHOR in MEDIA_DETAIL_QUERY
+MEDIA_DETAIL_QUERY_WITH_ENTRY = MEDIA_DETAIL_QUERY.replace(
+    _DETAIL_ANCHOR,
+    _DETAIL_ANCHOR + "        mediaListEntry { id progress status score(format: POINT_100) }\n",
+    1,
+)
+
+
+# Light single-media read: the list/episode fields only (no cast, crew, stats, relations,
+# streaming episodes). The Play button needs just id / titles / episode count / status /
+# next-airing; the detail query for the same title is 15-60x bigger (One Piece: 156 KB vs
+# 2.9 KB) and 2-5x slower server-side, which is most of a cold "Play next episode".
+LEAN_MEDIA_QUERY = """
+query ($idMal: Int, $id: Int, $type: MediaType) {
+    Media(idMal: $idMal, id: $id, type: $type) {
+        %s
+    }
+}
+""" % MEDIA_FIELDS.strip()
+
+
+def clear_user_state_caches():
+    """Invalidate only the viewer's list state (MediaList entries + list collections).
+
+    What a rating / favourite / reset changes. Everything else cached (browse rows,
+    media details, franchises) is unaffected, so the UI re-fetches nothing else."""
+    return _CACHE.clear_user_state()
+
+
 def clear_all_caches(expired_only=False):
     """Clear GraphQL disk/memory cache and in-process media/franchise caches."""
     if expired_only:
@@ -470,11 +506,20 @@ def clear_all_caches(expired_only=False):
 
 class AniListClient:
     def __init__(self):
-        self._session = requests.Session()
-        self._session.headers.update({"Content-Type": "application/json", "Accept": "application/json"})
+        # One Session per interpreter: with a reused interpreter (lifecycle.py) the
+        # TCP/TLS connection to AniList stays open across widget calls instead of a
+        # fresh handshake per request. Auth is re-applied every time so a login /
+        # logout is picked up immediately.
+        global _SESSION
+        if _SESSION is None:
+            _SESSION = requests.Session()
+            _SESSION.headers.update({"Content-Type": "application/json", "Accept": "application/json"})
+        self._session = _SESSION
         token = get_anilist_token()
         if token:
             self._session.headers["Authorization"] = f"Bearer {token}"
+        else:
+            self._session.headers.pop("Authorization", None)
 
     def get_franchise_cache(self, mal_id):
         return _FRANCHISE_CACHE.get(int(mal_id))
@@ -525,9 +570,10 @@ class AniListClient:
             time.sleep(wait)
         _LAST_REQUEST_AT = time.time()
 
-    def _post(self, query, variables=None, use_cache=True):
+    def _post(self, query, variables=None, use_cache=True, on_fresh=None):
         cached = _CACHE.get(query, variables) if use_cache else None
         if cached is not None:
+            perf.hit()
             return cached
 
         payload = {"query": query}
@@ -537,7 +583,9 @@ class AniListClient:
         for attempt in range(4):
             self._throttle()
             try:
+                _t_net = time.perf_counter()
                 resp = self._session.post(ANILIST_API, json=payload, timeout=_HTTP_TIMEOUT)
+                perf.net(time.perf_counter() - _t_net)
                 if resp.status_code == 429:
                     retry_after = int(resp.headers.get("Retry-After", 2 + attempt * 2))
                     xbmc.log(
@@ -592,6 +640,8 @@ class AniListClient:
                 return stale if stale is not None else None
 
             result = data.get("data")
+            if on_fresh is not None and result is not None:
+                on_fresh(result)  # network-fresh data only (never for cache hits)
             if use_cache and result is not None:
                 _CACHE.set(query, variables, result)
             return result
@@ -676,11 +726,47 @@ class AniListClient:
             variables["id"] = int(anilist_id)
         else:
             return None
-        data = self._post(MEDIA_DETAIL_QUERY, variables)
+        if self.has_token():
+            viewer = self._post(VIEWER_QUERY)  # cached; also what _entry() needs
+            uid = ((viewer or {}).get("Viewer") or {}).get("id")
+        else:
+            uid = None
+        if uid:
+            def _seed_entry(result):
+                m = result.get("Media") or {}
+                entry = m.pop("mediaListEntry", None)  # keep it out of the cached media
+                if m.get("id"):
+                    _CACHE.set(PROGRESS_QUERY, {"userId": uid, "mediaId": int(m["id"])},
+                               {"MediaList": entry})
+
+            data = self._post(MEDIA_DETAIL_QUERY_WITH_ENTRY, variables, on_fresh=_seed_entry)
+        else:
+            data = self._post(MEDIA_DETAIL_QUERY, variables)
         media = (data or {}).get("Media")
         if media and mal_id:
             _MEDIA_CACHE[int(mal_id)] = media
         return media
+
+    def get_media_lean(self, mal_id=None, anilist_id=None):
+        """Media with only the list/episode fields -- for callers that never read cast,
+        crew, relations or stats (the Play button). Prefers an already-cached full detail
+        (strictly richer, free), otherwise one small request. Never touches the in-process
+        full-media cache, so the detail view still gets its complete record."""
+        variables = {"type": "ANIME"}
+        if mal_id:
+            variables["idMal"] = int(mal_id)
+            if int(mal_id) in _MEDIA_CACHE:
+                return _MEDIA_CACHE[int(mal_id)]
+        elif anilist_id:
+            variables["id"] = int(anilist_id)
+        else:
+            return None
+        for full_query in (MEDIA_DETAIL_QUERY_WITH_ENTRY, MEDIA_DETAIL_QUERY):
+            cached = _CACHE.get(full_query, variables)
+            if cached and cached.get("Media"):
+                return cached["Media"]
+        data = self._post(LEAN_MEDIA_QUERY, variables)
+        return (data or {}).get("Media")
 
     def get_recommendations(self, mal_id, page=1, per_page=20):
         data = self._post(
@@ -866,19 +952,35 @@ class AniListClient:
             items.append(media)
             seen.add(int(mal))
 
+        # Collect candidates first, then resolve every uncached media in ONE batched
+        # request. Per-item get_media() paid a heavy detail query + the 0.35s throttle
+        # per title (N * ~0.5-1s cold), which dominated Home load time.
+        candidates = []  # (anilist_id, mal_id|None, progress)
         for anilist_id in progress_store.recent_anilist_ids():
             doc = progress_store.get(anilist_id) or {}
             prog = int(doc.get("progress") or 0)
             if prog <= 0:
                 continue
-            mal = doc.get("mal_id")
-            media = self.get_media(mal_id=mal) if mal else self.get_media(anilist_id=anilist_id)
-            _add(media, prog)
+            candidates.append((anilist_id, doc.get("mal_id"), prog))
         for anilist_id in resume.recent_anilist_ids():
             point = resume.get(anilist_id)
             if point:
                 # in-progress episode N -> completed up to N-1 (the seek resumes in N)
-                _add(self.get_media(anilist_id=anilist_id), max(0, int(point.get("ep") or 1) - 1))
+                candidates.append((anilist_id, None, max(0, int(point.get("ep") or 1) - 1)))
+
+        missing = [
+            a for a, mal, _ in candidates
+            if not (mal and int(mal) in _MEDIA_CACHE)
+        ]
+        fetched = self.get_media_many(missing) if missing else {}
+        for anilist_id, mal, prog in candidates:
+            media = _MEDIA_CACHE.get(int(mal)) if mal else None
+            if media is None:
+                try:
+                    media = fetched.get(int(anilist_id))
+                except (TypeError, ValueError):
+                    media = None
+            _add(media, prog)
         return items
 
     def watchlist(self, page=1, per_page=50):
@@ -952,6 +1054,15 @@ class AniListClient:
             state["rating"] = "dislike"
         return state
 
+    def _seed_entry(self, media_id, entry):
+        """Write the viewer's list entry for a media straight into the MediaList cache
+        slot (entry=None records "not on any list"), so the follow-up list_state() read
+        is an instant hit instead of another round trip. Call AFTER the invalidation."""
+        viewer = self._post(VIEWER_QUERY)
+        uid = ((viewer or {}).get("Viewer") or {}).get("id")
+        if uid and media_id:
+            _CACHE.set(PROGRESS_QUERY, {"userId": uid, "mediaId": int(media_id)}, {"MediaList": entry})
+
     def save_media_score(self, mal_id, sync_type):
         if not self.has_token():
             return False, "not_logged_in"
@@ -975,6 +1086,9 @@ class AniListClient:
                 {"id": int(entry_id)},
             )
             deleted = (data or {}).get("DeleteMediaListEntry") or {}
+            if deleted.get("deleted"):
+                clear_user_state_caches()
+                self._seed_entry(media_id, None)
             return bool(deleted.get("deleted")), "reset"
         if sync_type in ("favorites", "watchlist"):
             # "Add to Favourites" (561) and the search-panel watchlist toggle both
@@ -994,16 +1108,25 @@ class AniListClient:
                     {"id": int(entry_id)},
                 )
                 deleted = (data or {}).get("DeleteMediaListEntry") or {}
+                if deleted.get("deleted"):
+                    clear_user_state_caches()
+                    self._seed_entry(media_id, None)
                 return bool(deleted.get("deleted")), "removed"
             data = self._post(
                 """
                 mutation ($mediaId: Int, $status: MediaListStatus) {
-                    SaveMediaListEntry(mediaId: $mediaId, status: $status) { id status }
+                    SaveMediaListEntry(mediaId: $mediaId, status: $status) {
+                        id status progress score(format: POINT_100)
+                    }
                 }
                 """,
                 {"mediaId": media_id, "status": "PLANNING"},
             )
-            return bool((data or {}).get("SaveMediaListEntry")), "added"
+            saved = (data or {}).get("SaveMediaListEntry")
+            if saved:
+                clear_user_state_caches()
+                self._seed_entry(media_id, saved)
+            return bool(saved), "added"
         score_map = {"like": 85.0, "dislike": 25.0}
         score = score_map.get(sync_type)
         if score is None:
@@ -1024,13 +1147,19 @@ class AniListClient:
             mutation ($mediaId: Int, $score: Float, $status: MediaListStatus) {
                 SaveMediaListEntry(mediaId: $mediaId, score: $score, status: $status) {
                     id
-                    score
+                    status
+                    progress
+                    score(format: POINT_100)
                 }
             }
             """,
             {"mediaId": media_id, "score": score, "status": status},
         )
-        return bool((data or {}).get("SaveMediaListEntry")), sync_type
+        saved = (data or {}).get("SaveMediaListEntry")
+        if saved:
+            clear_user_state_caches()
+            self._seed_entry(media_id, saved)
+        return bool(saved), sync_type
 
     def update_progress(self, media_id, progress):
         """Advance AniList watched progress to `progress` (never regresses).

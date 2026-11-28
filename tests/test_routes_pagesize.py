@@ -46,3 +46,90 @@ class TestCategoryPageSize:
         with patch("resources.lib.routes.build_items", return_value=[]):
             h.trakt_trending()
         assert pages == [1]
+
+
+class TestGenreFilter:
+    """The side-rail Genre selector sends &genre=; it must reach AniList and survive paging."""
+
+    def _vars(self, info, params):
+        h = RouteHandler(1, params)
+        seen = []
+        h.client.browse = lambda variables, trending=False: (seen.append(dict(variables)) or ([], True))
+        with patch("resources.lib.routes.build_items", return_value=[]):
+            getattr(h, info)()
+        return seen[0]
+
+    def test_genre_is_sent_to_anilist_for_shows(self):
+        v = self._vars("dir_all", {"info": "dir_tv", "genre": "Ecchi", "page": "2"})
+        assert v["includedGenres"] == ["Ecchi"] and v["page"] == 2
+
+    def test_genre_applies_to_specials_too(self):
+        assert self._vars("dir_ova", {"info": "dir_ova", "genre": "Comedy"})["includedGenres"] == ["Comedy"]
+
+    def test_no_genre_means_no_filter(self):
+        assert "includedGenres" not in self._vars("dir_all", {"info": "dir_tv"})
+
+
+class TestCategoryLatestAndPager:
+    """Category results: newest first, with Previous/Next tiles the skin turns into a page change."""
+
+    def _handler(self, params, has_next=True, media_n=3):
+        h = RouteHandler(1, params)
+        seen = []
+        h.client.browse = lambda v, trending=False: (seen.append(dict(v)) or ([{"id": i} for i in range(media_n)], has_next))
+        return h, seen
+
+    def _run(self, params, **kw):
+        h, seen = self._handler(params, **kw)
+        added = []
+        with patch("resources.lib.routes.build_items", side_effect=lambda m: [object() for _ in m]), \
+             patch.object(RouteHandler, "_directory_entries", lambda self, items: [("u", object(), False)] * len(items)), \
+             patch("resources.lib.routes.xbmcplugin.addDirectoryItems", lambda handle, e: added.extend(e)):
+            h.discover()
+        return seen[0], added
+
+    def test_latest_sort_maps_to_newest_start_date(self):
+        v, _ = self._run({"info": "discover", "with_genres": "Ecchi", "sort_by": "primary_release_date.desc", "widget": "true"})
+        assert v["sort"] == ["START_DATE_DESC", "POPULARITY_DESC"]
+        assert v["includedGenres"] == ["Ecchi"]
+
+    def test_popularity_default_is_untouched(self):
+        v, _ = self._run({"info": "discover", "with_genres": "Ecchi", "widget": "true"})
+        assert v["sort"] == ["POPULARITY_DESC", "SCORE_DESC"]
+
+    def test_first_page_has_next_tile_only(self):
+        _, added = self._run({"info": "discover", "with_genres": "Ecchi", "pager": "true", "widget": "true", "limit": "30", "page": "1"})
+        props = [e[1].getProperty("pager") for e in added if hasattr(e[1], "getProperty")]
+        assert props.count("next") == 1 and "prev" not in props
+
+    def test_middle_page_ends_with_prev_then_next_and_starts_with_a_result(self):
+        _, added = self._run({"info": "discover", "with_genres": "Ecchi", "pager": "true", "widget": "true", "limit": "30", "page": "3"})
+        kinds = [e[1].getProperty("pager") if hasattr(e[1], "getProperty") else "" for e in added]
+        assert kinds[0] == ""                      # item #1 is a real result -> focus lands on the top
+        assert kinds[-2:] == ["prev", "next"]
+        assert added[-2][1].getProperty("pager_page") == "2" and added[-1][1].getProperty("pager_page") == "4"
+
+    def test_pager_tiles_use_the_shipped_arrow_art_not_a_folder_icon(self):
+        import os
+        _, added = self._run({"info": "discover", "with_genres": "Ecchi", "pager": "true", "widget": "true", "page": "2"})
+        tiles = [e[1] for e in added if hasattr(e[1], "getProperty") and e[1].getProperty("pager")]
+        assert tiles, "no pager tiles"
+        for li in tiles:
+            art = li.getArt("poster")
+            assert os.path.basename(art) in ("pager_prev.png", "pager_next.png")
+            assert "DefaultFolder" not in art
+
+    def test_arrow_art_files_ship_with_the_addon(self):
+        import os
+        media = os.path.join(os.path.dirname(__file__), "..", "resources", "media")
+        for name in ("pager_prev.png", "pager_next.png"):
+            assert os.path.getsize(os.path.join(media, name)) > 1000
+
+    def test_last_page_has_no_next_tile(self):
+        _, added = self._run({"info": "discover", "with_genres": "Ecchi", "pager": "true", "widget": "true", "page": "5"}, has_next=False)
+        kinds = [e[1].getProperty("pager") for e in added if hasattr(e[1], "getProperty")]
+        assert "next" not in kinds and "prev" in kinds
+
+    def test_no_pager_param_means_no_tiles(self):
+        _, added = self._run({"info": "discover", "with_genres": "Ecchi", "widget": "true", "page": "3"})
+        assert not any(getattr(e[1], "getProperty", lambda k: "")("pager") for e in added)

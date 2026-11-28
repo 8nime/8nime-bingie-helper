@@ -16,6 +16,13 @@
     <summary lang="en_GB">AniList lists and Bingie info for anime</summary>
     <description lang="en_GB">Serves Bingie hub widgets, More Info panels, and metadata from AniList GraphQL. Playback hands off to Otaku, WatchNixtoons2, or Fanime F when you play an episode or movie.</description>
     <license>GPL-3.0-or-later</license>
+    <!-- reuselanguageinvoker MUST stay false. With it on, Kodi hard-crashed (access
+         violation inside the embedded Python: python314.dll on Kodi 22 RC2, python3.8.dll on
+         Kodi 21.3) within a minute of launch, right as a skin hub window opened while Home's
+         widgets were calling the plugin concurrently. Every crash had it on; ~12 minutes of
+         heavy use with it off had none. resources/lib/lifecycle.py (per-call state reset)
+         is kept but is a no-op cost when this is off. -->
+    <reuselanguageinvoker>false</reuselanguageinvoker>
     <platform>all</platform>
     <assets>
       <icon>resources/icon.png</icon>

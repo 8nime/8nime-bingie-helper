@@ -2,6 +2,7 @@
 import xbmcaddon
 
 OTAKU_ID = "plugin.video.otaku"
+OTAKU_TESTING_ID = "plugin.video.otaku.testing"
 OTAKU_ANILIST_TOKEN = "anilist.token"
 OTAKU_ANILIST_USERNAME = "anilist.username"
 
@@ -60,13 +61,15 @@ def set_anilist_token(token, username=""):
     username = (username or "").strip()
     ADDON.setSetting("anilist_token", token)
     ADDON.setSetting("anilist_username", username)
-    _set_addon_setting(OTAKU_ID, OTAKU_ANILIST_TOKEN, token)
-    _set_addon_setting(OTAKU_ID, OTAKU_ANILIST_USERNAME, username)
+    for otaku_id in (OTAKU_ID, OTAKU_TESTING_ID):
+        _set_addon_setting(otaku_id, OTAKU_ANILIST_TOKEN, token)
+        _set_addon_setting(otaku_id, OTAKU_ANILIST_USERNAME, username)
 
 
 def clear_anilist_token():
     """Log out: clear the helper's token + the mirrored Otaku token."""
     ADDON.setSetting("anilist_token", "")
     ADDON.setSetting("anilist_username", "")
-    _set_addon_setting(OTAKU_ID, OTAKU_ANILIST_TOKEN, "")
-    _set_addon_setting(OTAKU_ID, OTAKU_ANILIST_USERNAME, "")
+    for otaku_id in (OTAKU_ID, OTAKU_TESTING_ID):
+        _set_addon_setting(otaku_id, OTAKU_ANILIST_TOKEN, "")
+        _set_addon_setting(otaku_id, OTAKU_ANILIST_USERNAME, "")

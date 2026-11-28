@@ -6,8 +6,8 @@ import xbmc
 import xbmcaddon
 import xbmcgui
 
-from resources.lib import art_overrides, identity
-from resources.lib.api import AniListClient, clear_all_caches
+from resources.lib import art_overrides, identity, perf
+from resources.lib.api import AniListClient, clear_all_caches, clear_user_state_caches
 from resources.lib.cache import format_cache_size, get_api_cache
 from resources.lib.listitems import _clean_description, _title
 from resources.lib.window_state import bump_widget_reload
@@ -129,27 +129,19 @@ def sync_trakt_rating(args):
     try:
         ok, action = client.save_media_score(int(mal_id), sync_type)
         if ok:
-            # Bust the AniList cache so My List (cached MediaListCollection) and the
-            # detail dialog's on-list/rating state (OnMyList/MyRating) reflect this
-            # change. No success toast: the favourite button's label/icon flip
-            # ("Add To Favorite" + plus <-> "Remove From Favorite" + minus) via the
-            # OnMyList/MyRating the refreshed detail item carries is the feedback.
-            clear_all_caches(expired_only=False)
-            # Pre-warm the caches the refreshed detail + My List widget will read,
-            # WHILE the spinner is still up, so their re-query is an instant cache
-            # hit and the view updates before the spinner closes -- not after.
-            try:
-                media = client.get_media(int(mal_id))
-                if media and media.get("id"):
-                    client.list_state(media["id"])
-                client.watchlist()
-            except Exception:
-                pass
+            # save_media_score already invalidated ONLY the viewer's list state (My List
+            # collections) and seeded the fresh list entry from the mutation response,
+            # so the refreshed detail's on-list/rating state (OnMyList/MyRating) is an
+            # instant cache hit. No success toast: the favourite button's label/icon
+            # flip is the feedback. We deliberately do NOT wipe the whole cache nor
+            # pre-warm My List here -- that was ~8 sequential requests behind a modal
+            # spinner (very slow on a Shield); My List re-fetches lazily when shown.
             bump_widget_reload()
             xbmc.executebuiltin("Container.Refresh")
             xbmc.sleep(_REFRESH_SETTLE_MS)
     finally:
         _busy_close()
+        perf.log_summary({"action": "rate:%s" % sync_type}, status="ok" if ok else "failed")
     if not ok:
         xbmcgui.Dialog().notification(
             ADDON.getAddonInfo("name"),
@@ -247,7 +239,33 @@ def category_sort(args):
     xbmc.executebuiltin(f'Container.Update({target})')
 
 
+# AniList's own genre taxonomy (adult-only "Hentai" deliberately omitted).
+CATEGORY_GENRES = [
+    "Action", "Adventure", "Comedy", "Drama", "Ecchi", "Fantasy", "Horror",
+    "Mahou Shoujo", "Mecha", "Music", "Mystery", "Psychological", "Romance",
+    "Sci-Fi", "Slice of Life", "Sports", "Supernatural", "Thriller",
+]
+
+
+def category_genre(args):
+    """Side-blade Genre: pick an AniList genre to filter this view (or clear it)."""
+    path = (args.get("path") or "").replace('"', "")
+    if not path:
+        return
+    current = dict(parse_qsl(urlsplit(path).query)).get("genre", "")
+    options = ["All genres"] + CATEGORY_GENRES
+    preselect = options.index(current) if current in options else 0
+    idx = xbmcgui.Dialog().select("Genre", options, preselect=preselect)
+    if idx is None or idx < 0:
+        return
+    target = _merge_query(path, {"genre": CATEGORY_GENRES[idx - 1] if idx else None})
+    xbmc.executebuiltin(f'Container.Update({target})')
+
+
 def main():
+    from resources.lib import lifecycle
+
+    lifecycle.begin_call()  # interpreter is reused between calls (see lifecycle.py)
     raw = sys.argv[1:]
     args = dict(arg.split("=", 1) for arg in raw if "=" in arg)
     # Some skin actions are passed as a bare positional token (e.g. sync_trakt,
@@ -292,6 +310,9 @@ def main():
         return
     if args.get("action") == "catsort":
         category_sort(args)
+        return
+    if args.get("action") == "catgenre":
+        category_genre(args)
         return
     if args.get("anilist_login") == "true":
         from resources.lib import anilist_login

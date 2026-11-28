@@ -167,3 +167,40 @@ class TestAniListLoginDispatch:
         monkeypatch.setattr(sys, "argv", ["default.py", "anilist_logout=true"])
         default_mod.main()
         assert flags.get("logout") and flags.get("reload")
+
+
+class TestCategoryGenre:
+    PATH = "plugin://plugin.video.8nime.bingie.helper/?info=dir_tv&sort=score&page=3"
+
+    def _run(self, monkeypatch, pick):
+        updates = []
+        monkeypatch.setattr(default_mod.xbmc, "executebuiltin", lambda cmd, *a: updates.append(cmd))
+        monkeypatch.setattr(default_mod.xbmcgui.Dialog, "select",
+                            lambda self, heading, options, **kw: pick(options))
+        default_mod.category_genre({"path": self.PATH})
+        return updates
+
+    def test_picking_a_genre_filters_and_restarts_at_page_one(self, monkeypatch):
+        updates = self._run(monkeypatch, lambda opts: opts.index("Ecchi"))
+        assert len(updates) == 1
+        assert "genre=Ecchi" in updates[0]
+        assert "page=" not in updates[0]          # new filter -> back to the first page
+        assert "sort=score" in updates[0]         # other filters survive
+
+    def test_all_genres_clears_the_filter(self, monkeypatch):
+        monkeypatch.setattr(default_mod, "_merge_query", default_mod._merge_query)
+        updates = []
+        monkeypatch.setattr(default_mod.xbmc, "executebuiltin", lambda cmd, *a: updates.append(cmd))
+        monkeypatch.setattr(default_mod.xbmcgui.Dialog, "select", lambda self, h, o, **kw: 0)
+        default_mod.category_genre({"path": self.PATH + "&genre=Comedy"})
+        assert "genre" not in updates[0]
+
+    def test_cancel_does_nothing(self, monkeypatch):
+        assert self._run(monkeypatch, lambda opts: -1) == []
+
+    def test_catgenre_action_is_dispatched(self, monkeypatch):
+        called = {}
+        monkeypatch.setattr(default_mod, "category_genre", lambda args: called.update(args))
+        monkeypatch.setattr(sys, "argv", ["default.py", "action=catgenre", "path=plugin://x/?info=dir_tv"])
+        default_mod.main()
+        assert called.get("path") == "plugin://x/?info=dir_tv"

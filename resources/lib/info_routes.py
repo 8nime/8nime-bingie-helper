@@ -36,7 +36,7 @@ from resources.lib.listitems import (
     _title,
 )
 from resources.lib.playback import (
-    PLAYBACK_OTAKU,
+    OTAKU_FAMILY,
     PLAYBACK_WATCHNIXTOONS2,
     PLAYBACK_FANIME_F,
     get_playback_key,
@@ -852,7 +852,9 @@ class InfoHandler:
         debuglog.dbg("trakt_upnext START mal=%s" % mal_id)
         if not mal_id:
             return self._finish([], "episodes")
-        media = self.client.get_media(mal_id=mal_id)
+        # Lean read: the fast paths below only need list/episode fields. The full detail
+        # (cast/crew/relations/stats) is fetched only if we must build the franchise.
+        media = self.client.get_media_lean(mal_id=mal_id)
         debuglog.dbg("trakt_upnext got media mal=%s eps=%s" % (mal_id, (media or {}).get("episodes")))
         if not media:
             return self._finish([], "episodes")
@@ -878,6 +880,13 @@ class InfoHandler:
         # The viewed cour is untouched (a sibling season may be the one in progress)
         # or fully finished (advance to the next season) -> consult the franchise.
         debuglog.dbg("trakt_upnext collecting franchise mal=%s ..." % mal_id)
+        # The only franchise branch that needs more than the lean record is the PREQUEL
+        # walk (_prequel_anchor), used when Fribb has no TVDB mapping for this entry; the
+        # relations it reads exist only on the full detail. Upgrade just for that case --
+        # a mapped title (the common one) builds from the lean record with no extra request.
+        tvdb_id, _season = season_map.lookup(media.get("id"), media.get("idMal"))
+        if not tvdb_id:
+            media = self.client.get_media(mal_id=mal_id) or media
         franchise = self._franchise(media)
         debuglog.dbg("trakt_upnext franchise ready mal=%s cours=%s" % (mal_id, len(list(iter_cours(franchise))) if franchise else 0))
         show_title = franchise_show_title(franchise, _title) if franchise else _title(media)
@@ -983,7 +992,7 @@ class InfoHandler:
         # (WatchNixtoons2 / Fanime) instead return a results DIRECTORY, which
         # setResolvedUrl can't play ("nothing happens") — open it so the user
         # picks a source.
-        if get_playback_key() == PLAYBACK_OTAKU:
+        if get_playback_key() in OTAKU_FAMILY:
             xbmcplugin.setResolvedUrl(self.handle, True, xbmcgui.ListItem(path=path))
             self._record_watched(mal_id, media, episode, is_movie)
             return True

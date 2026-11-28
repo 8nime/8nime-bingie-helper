@@ -53,12 +53,13 @@
       <group id="1" label="">
         <setting id="playback_plugin" type="string" label="32031" help="32032">
           <level>0</level>
-          <default>watchnixtoons2</default>
+          <default>otaku</default>
           <constraints>
             <options>
               <option label="32033">otaku</option>
               <option label="32034">watchnixtoons2</option>
               <option label="32035">fanime_f</option>
+              <option label="32036">otaku_testing</option>
             </options>
           </constraints>
           <control type="list" format="string">
