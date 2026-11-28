@@ -3,7 +3,6 @@ import json
 import random
 import time
 
-import requests
 import xbmc
 import xbmcaddon
 
@@ -18,6 +17,13 @@ _CACHE = get_api_cache()
 _MEDIA_CACHE = {}
 _FRANCHISE_CACHE = {}
 _SESSION = None
+
+
+def _requests():
+    """Import `requests` lazily (see AniListClient._session)."""
+    import requests
+    return requests
+
 _MIN_REQUEST_INTERVAL = 0.35
 _LAST_REQUEST_AT = 0.0
 # Seconds before an AniList HTTP request is abandoned.
@@ -275,7 +281,7 @@ def validate_token(token):
     if not token:
         return None
     try:
-        resp = requests.post(
+        resp = _requests().post(
             ANILIST_API,
             json={"query": VIEWER_QUERY},
             headers={
@@ -505,21 +511,29 @@ def clear_all_caches(expired_only=False):
 
 
 class AniListClient:
-    def __init__(self):
-        # One Session per interpreter: with a reused interpreter (lifecycle.py) the
-        # TCP/TLS connection to AniList stays open across widget calls instead of a
-        # fresh handshake per request. Auth is re-applied every time so a login /
-        # logout is picked up immediately.
+    # The HTTP session is created on FIRST USE, not in __init__: importing `requests` /
+    # urllib3 is ~75% of the helper's import time and a warm (cache-hit) call never
+    # touches the network. One Session per interpreter; auth is re-applied on every
+    # access so a login / logout is picked up immediately.
+    @property
+    def _session(self):
+        override = self.__dict__.get("_session_override")  # tests inject a fake here
+        if override is not None:
+            return override
         global _SESSION
         if _SESSION is None:
-            _SESSION = requests.Session()
+            _SESSION = _requests().Session()
             _SESSION.headers.update({"Content-Type": "application/json", "Accept": "application/json"})
-        self._session = _SESSION
         token = get_anilist_token()
         if token:
-            self._session.headers["Authorization"] = f"Bearer {token}"
+            _SESSION.headers["Authorization"] = f"Bearer {token}"
         else:
-            self._session.headers.pop("Authorization", None)
+            _SESSION.headers.pop("Authorization", None)
+        return _SESSION
+
+    @_session.setter
+    def _session(self, value):
+        self.__dict__["_session_override"] = value
 
     def get_franchise_cache(self, mal_id):
         return _FRANCHISE_CACHE.get(int(mal_id))

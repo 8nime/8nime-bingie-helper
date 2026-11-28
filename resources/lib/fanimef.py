@@ -23,9 +23,7 @@ dry-run. Episode keys in ``epslistplace`` are 0-indexed ("0" == episode 1).
 import json
 import re
 
-import requests
-
-from resources.lib.wnt2 import best_series  # generic (candidates, *titles) matcher
+from resources.lib.wnt2 import _new_session, best_series  # generic matcher + lazy-requests session
 
 FANIMEF_PLUGIN = "plugin.video.fanimef"
 BASE_URL = "https://animixplay.la"
@@ -58,7 +56,7 @@ def _headers(referer=None):
 
 def search_series(query, session=None, dub=False):
     """Return [(href, title), ...] for a search, filtered to the requested lang."""
-    session = session or requests.session()
+    session = session or _new_session()
     resp = session.post(
         API_URL,
         data={"q2": query, "origin": "1", "d": "gogoanime.tel"},
@@ -82,7 +80,7 @@ def search_series(query, session=None, dub=False):
 
 def episode_list(series_href, session=None):
     """Return {episode_number: embed_url} for a series (keys 0-indexed -> 1-based)."""
-    session = session or requests.session()
+    session = session or _new_session()
     url = series_href if series_href.startswith("http") else BASE_URL + series_href
     html = session.get(url, headers=_headers(), timeout=15).text
     m = _EPS_RE.search(html)
@@ -101,7 +99,7 @@ def episode_list(series_href, session=None):
 
 def resolve_stream(embed_url, session=None):
     """Resolve an episode embed URL to (m3u8_url, tracks) via echovideo getSources."""
-    session = session or requests.session()
+    session = session or _new_session()
     if "/embed-3/" in embed_url:
         key = embed_url.rsplit("/embed-3/", 1)[-1]
     else:
@@ -136,7 +134,7 @@ def resolve_episode(titles, number, dub=False, min_score=0.55):
         number = int(number)
     except (TypeError, ValueError):
         return None, {"error": "bad episode"}
-    session = requests.session()
+    session = _new_session()
     debug = {"tried": [], "series": None, "score": 0.0}
     for title in [t for t in titles if t]:
         results = search_series(title, session, dub=dub)

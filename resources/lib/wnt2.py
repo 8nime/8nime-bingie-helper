@@ -25,14 +25,11 @@ import ssl
 import time
 from urllib.parse import urlencode, urlparse
 
-import requests
 import xbmc
 from resources.lib import debuglog
-from requests.adapters import HTTPAdapter
-from urllib3.poolmanager import PoolManager
-from urllib3.exceptions import InsecureRequestWarning
 
-requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+# requests / urllib3 are imported lazily: they are most of the helper's cold-start import
+# time and only a playback resolve (a real network call) needs them.
 
 WNT2_PLUGIN = "plugin.video.watchnixtoons2"
 
@@ -89,18 +86,41 @@ _MOVIE_RE = re.compile(r'<a href="([^"]+).*?>([^<]+)')
 _LANG_NOISE = re.compile(r"\b(english|dubbed|subbed|dub|sub|movie|ova)\b", re.IGNORECASE)
 
 
-class _TLSAdapter(HTTPAdapter):
-    def __init__(self, ssl_version, *a, **k):
-        self._ssl_version = ssl_version
-        super().__init__(*a, **k)
+_TLS_ADAPTER_CLS = None
 
-    def init_poolmanager(self, connections, maxsize, block=False):
-        self.poolmanager = PoolManager(
-            num_pools=connections,
-            maxsize=maxsize,
-            block=block,
-            ssl_version=self._ssl_version,
-        )
+
+def _new_session():
+    """requests.session() with the insecure-request warning silenced (lazy import)."""
+    import requests
+    from urllib3.exceptions import InsecureRequestWarning
+
+    requests.packages.urllib3.disable_warnings(InsecureRequestWarning)
+    return requests.session()
+
+
+def _tls_adapter(ssl_version):
+    """Build the pinned-TLS-version adapter; the class is created on first use because
+    it subclasses requests' HTTPAdapter (a lazy import)."""
+    global _TLS_ADAPTER_CLS
+    if _TLS_ADAPTER_CLS is None:
+        from requests.adapters import HTTPAdapter
+        from urllib3.poolmanager import PoolManager
+
+        class _TLSAdapter(HTTPAdapter):
+            def __init__(self, ssl_version, *a, **k):
+                self._ssl_version = ssl_version
+                super().__init__(*a, **k)
+
+            def init_poolmanager(self, connections, maxsize, block=False):
+                self.poolmanager = PoolManager(
+                    num_pools=connections,
+                    maxsize=maxsize,
+                    block=block,
+                    ssl_version=self._ssl_version,
+                )
+
+        _TLS_ADAPTER_CLS = _TLSAdapter
+    return _TLS_ADAPTER_CLS(ssl_version)
 
 
 def _request(session, url, data=None, referer=None):
@@ -116,7 +136,7 @@ def _request(session, url, data=None, referer=None):
 
     uri = urlparse(url)
     domain = uri.scheme + "://" + uri.netloc
-    adapters = [_TLSAdapter(ssl.PROTOCOL_TLSv1_2), _TLSAdapter(ssl.PROTOCOL_TLSv1_1)]
+    adapters = [_tls_adapter(ssl.PROTOCOL_TLSv1_2), _tls_adapter(ssl.PROTOCOL_TLSv1_1)]
 
     status, i, resp = 0, 0, None
     while status not in (200, 204) and i < 2:
@@ -146,7 +166,7 @@ def _norm(text):
 
 def search_series(query, base_url, session=None):
     """Return [(link, name), ...] for a series search, best-first as the site lists them."""
-    session = session or requests.session()
+    session = session or _new_session()
     resp = _request(
         session,
         base_url + "/search",
@@ -225,7 +245,7 @@ def episode_list(series_url, base_url, session=None, force_refresh=False):
         entry = cache.get(url)
         if entry and (time.time() - (entry.get("ts") or 0)) < _EPISODE_LIST_TTL:
             return [tuple(e) for e in entry.get("eps") or []]
-    session = session or requests.session()
+    session = session or _new_session()
     resp = _request(session, url)
     seg = _slice(resp.text, _EPISODE_START, _EPISODE_END)
     eps = [
@@ -376,7 +396,7 @@ def match_episode(episodes, number, season=1, offset=0, lang="sub", titles=None)
 
 def movie_list(base_url, session=None):
     """Return [(url, name), ...] from wcostream's /movie-list page."""
-    session = session or requests.session()
+    session = session or _new_session()
     html = _request(session, base_url + MOVIE_LIST_PATH).text
     i = html.find('"ddmcc"')
     if i == -1:
@@ -389,7 +409,7 @@ def resolve_movie_url(titles, base_url, lang="sub", min_score=0.6):
     """Find a wcostream movie-page URL by title (movies live on /movie-list, not
     series search). Returns (movie_url, debug). The page URL plays directly via
     WNT2 actionResolve, just like an episode page."""
-    session = requests.session()
+    session = _new_session()
     movies = movie_list(base_url, session)
     debug = {"candidates": len(movies), "movie": None, "score": 0.0}
     if not movies:
@@ -502,7 +522,7 @@ def resolve_episode_url(titles, number, base_url, lang="sub", min_score=0.55,
     are needed to pin the right one. Returns (episode_url, debug) where debug is a
     dict describing what matched, for logging / dry-run output.
     """
-    session = requests.session()
+    session = _new_session()
     titles = [t for t in titles if t]
     debug = {"tried": [], "series": None, "score": 0.0, "episodes": 0,
              "season": season, "offset": offset}
