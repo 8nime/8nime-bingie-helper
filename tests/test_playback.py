@@ -53,3 +53,56 @@ class TestPlayMoviePath:
         with patch.object(playback.ADDON, "getSetting", return_value="otaku"):
             path = playback.play_movie_path({"idMal": 199}, title="Spirited Away")
         assert path == "plugin://plugin.video.otaku/play_movie/199/"
+
+
+class TestEpisodeUnaired:
+    """Unaired titles/episodes must not resolve to an Otaku URL (dead Play)."""
+
+    def test_not_yet_released_is_unaired(self):
+        assert playback.episode_unaired({"status": "NOT_YET_RELEASED"}) is True
+        assert playback.episode_unaired({"status": "NOT_YET_RELEASED"}, 1) is True
+
+    def test_releasing_episode_before_next_airing_is_aired(self):
+        media = {"status": "RELEASING", "nextAiringEpisode": {"episode": 8, "airingAt": 2_000_000_000}}
+        assert playback.episode_unaired(media, 7, now=1_000_000_000) is False
+
+    def test_next_episode_in_future_is_unaired(self):
+        media = {"status": "RELEASING", "nextAiringEpisode": {"episode": 1, "airingAt": 2_000_000_000}}
+        assert playback.episode_unaired(media, 1, now=1_000_000_000) is True
+
+    def test_stale_airing_time_is_treated_as_aired(self):
+        media = {"status": "RELEASING", "nextAiringEpisode": {"episode": 1, "airingAt": 1_000_000_000}}
+        assert playback.episode_unaired(media, 1, now=2_000_000_000) is False
+
+    def test_no_episode_on_releasing_title_is_not_unaired(self):
+        media = {"status": "RELEASING", "nextAiringEpisode": {"episode": 1, "airingAt": 2_000_000_000}}
+        assert playback.episode_unaired(media, None, now=1_000_000_000) is False
+
+    def test_missing_media_is_not_unaired(self):
+        assert playback.episode_unaired(None, 1) is False
+
+    def test_next_airing_at(self):
+        assert playback.next_airing_at({"nextAiringEpisode": {"airingAt": 123}}) == 123
+        assert playback.next_airing_at({"nextAiringEpisode": None}) is None
+        assert playback.next_airing_at({}) is None
+
+
+class TestResolvePlayPathUnaired:
+    def test_unaired_episode_resolves_to_none(self):
+        media = {"idMal": 59193, "status": "NOT_YET_RELEASED", "format": "TV"}
+        with patch.object(playback.ADDON, "getSetting", return_value="otaku"):
+            assert playback.resolve_play_path(media=media, mal_id=59193, episode=1) is None
+
+    def test_unaired_movie_resolves_to_none(self):
+        media = {"idMal": 199, "status": "NOT_YET_RELEASED", "format": "MOVIE"}
+        with patch.object(playback.ADDON, "getSetting", return_value="otaku"):
+            assert playback.resolve_play_path(media=media, mal_id=199, is_movie=True) is None
+
+    def test_aired_episode_still_resolves_to_otaku(self):
+        media = {"idMal": 40748, "status": "RELEASING",
+                 "nextAiringEpisode": {"episode": 8, "airingAt": 2_000_000_000}}
+        with patch.object(playback.ADDON, "getSetting", return_value="otaku"):
+            with patch.object(playback.time, "time", return_value=1_000_000_000):
+                path = playback.resolve_play_path(media=media, mal_id=40748, episode=7)
+        assert path == "plugin://plugin.video.otaku/play/40748/7"
+

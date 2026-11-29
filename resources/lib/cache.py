@@ -152,7 +152,9 @@ class ApiCache:
         if data is None:
             return
         key = self._key(query, variables)
-        payload = {"ts": time.time(), "data": data}
+        # "v" (the query variables) is stored so clear_matching can find one title's entries
+        # without knowing their hashed keys. It is written BEFORE "data" (see _stored_vars).
+        payload = {"ts": time.time(), "v": variables or {}, "data": data}
         self._memory[key] = payload
         path = self._path(key)
         try:
@@ -227,6 +229,57 @@ class ApiCache:
                         removed += 1
         except Exception as exc:
             xbmc.log(f"[AniListBingieHelper] User-state cache clear failed: {exc}", xbmc.LOGERROR)
+        return removed
+
+    # Read at most this much of an entry to recover its variables: the "v" object sits at
+    # the head of the file, so a title refresh never parses a 150 KB detail response.
+    _VARS_HEAD_BYTES = 4096
+
+    @classmethod
+    def _stored_vars(cls, path):
+        """The query variables saved with an on-disk entry, or None when the entry predates
+        them or cannot be read. Only the file head is read; a full parse is the fallback."""
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                head = handle.read(cls._VARS_HEAD_BYTES)
+        except OSError:
+            return None
+        marker = head.find(', "data": ')
+        if marker != -1:
+            try:
+                payload = json.loads(head[:marker] + "}")
+                return payload.get("v")
+            except ValueError:
+                pass  # marker text inside a variable value: fall through to a full parse
+        try:
+            with open(path, "r", encoding="utf-8") as handle:
+                return (json.load(handle) or {}).get("v")
+        except (OSError, ValueError, AttributeError):
+            return None
+
+    def clear_matching(self, predicate):
+        """Drop every entry (memory + disk) whose saved query variables satisfy `predicate`.
+        Entries written before variables were saved are left alone. Returns files removed."""
+        for key in [k for k, p in self._memory.items() if predicate(p.get("v"))]:
+            self._memory.pop(key, None)
+        removed = 0
+        try:
+            names = os.listdir(CACHE_DIR)
+        except OSError:
+            return removed
+        for name in names:
+            if not name.endswith(".json"):
+                continue
+            path = os.path.join(CACHE_DIR, name)
+            variables = self._stored_vars(path)
+            if variables is None or not predicate(variables):
+                continue
+            try:
+                os.remove(path)
+                removed += 1
+            except OSError:
+                pass
+            self._memory.pop(name[:-5], None)
         return removed
 
     def clear_all(self):

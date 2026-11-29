@@ -10,9 +10,9 @@ from resources.lib import api, favorites
 
 @pytest.fixture(autouse=True)
 def _clean():
-    favorites._save({"items": {}, "queue": []})
+    favorites._save({"items": {}, "queue": [], "pinned": {}, "ratings": {}})
     yield
-    favorites._save({"items": {}, "queue": []})
+    favorites._save({"items": {}, "queue": [], "pinned": {}, "ratings": {}})
 
 
 @pytest.fixture
@@ -76,9 +76,12 @@ class TestLocalFirstActions:
         media, has_next = client.watchlist()
         assert [m["id"] for m in media] == [77, 1] and has_next is False
 
-    def test_not_logged_in_is_refused(self, client):
+    def test_not_logged_in_stays_local(self, client):
+        # No AniList account: the like is kept on this device only, nothing is queued or sent.
         client.has_token = MagicMock(return_value=False)
-        assert client.save_media_score(5, "like") == (False, "not_logged_in")
+        assert client.save_media_score(5, "like") == (True, "like")
+        assert favorites.local_rating(99) == "like"
+        assert favorites.pending() == 0
 
 
 class TestBackgroundSync:
@@ -98,16 +101,19 @@ class TestBackgroundSync:
         assert service.process_one_favorite(C()) is None             # queue drained
 
     def test_process_job_adds_and_removes_planning_entries(self, client):
-        client._planning_entry_id = MagicMock(side_effect=[None, 555])
+        # no entry -> PLANNING saved; then a PLANNING entry with progress 0 and score 0 -> deleted by entry id
+        client._entry = MagicMock(side_effect=[None, {"id": 555, "status": "PLANNING", "progress": 0, "score": 0}])
         calls = []
         client._post = MagicMock(side_effect=lambda q, v=None, **k: (calls.append(v), {"SaveMediaListEntry": {"id": 1}, "DeleteMediaListEntry": {"deleted": True}})[1])
         assert client.process_job({"id": 99, "op": "fav", "value": True}) is True      # not on the list -> saved
         assert calls[-1] == {"mediaId": 99, "status": "PLANNING"}
-        assert client.process_job({"id": 99, "op": "fav", "value": False}) is True     # on the list -> deleted by entry id
+        assert client.process_job({"id": 99, "op": "fav", "value": False}) is True     # PLANNING, untouched -> deleted by entry id
         assert calls[-1] == {"id": 555}
 
     def test_process_job_is_idempotent(self, client):
-        client._planning_entry_id = MagicMock(return_value=555)
-        assert client.process_job({"id": 99, "op": "fav", "value": True}) is True      # already favourited: nothing sent
-        client._planning_entry_id = MagicMock(return_value=None)
+        client._post = MagicMock(return_value=None)        # any AniList write would be a failure here
+        client._entry = MagicMock(return_value={"id": 555, "status": "PLANNING", "progress": 0, "score": 0})
+        assert client.process_job({"id": 99, "op": "fav", "value": True}) is True      # already PLANNING: nothing sent
+        client._entry = MagicMock(return_value=None)
         assert client.process_job({"id": 99, "op": "fav", "value": False}) is True     # already absent: nothing sent
+        client._post.assert_not_called()

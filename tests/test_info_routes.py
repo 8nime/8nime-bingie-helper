@@ -390,11 +390,11 @@ class TestEpisodeProgressBar:
 
 class TestSortOrder:
     """The `sort_order` setting flips the display order of the seasons list and the
-    episode lists; default is newest-first (desc)."""
+    episode lists; default is oldest-first (asc)."""
 
-    def test_descending_is_the_default(self, monkeypatch):
+    def test_ascending_is_the_default(self, monkeypatch):
         monkeypatch.setattr(info_routes._ADDON, "getSetting", lambda key: "")
-        assert info_routes._sort_descending() is True
+        assert info_routes._sort_descending() is False
 
     def test_explicit_asc_disables_descending(self, monkeypatch):
         monkeypatch.setattr(info_routes._ADDON, "getSetting", lambda key: "asc")
@@ -849,3 +849,74 @@ class TestTmdbAbsoluteEpisodes:
     def test_untrusted_when_counts_do_not_add_up(self, monkeypatch):
         self._patch(monkeypatch, [3, 4])
         assert self._handler()._tmdb_absolute_episodes(1, 5) == {}
+
+
+class TestUpnextUnaired:
+    """Play-button rows for titles/episodes that have not aired must be a non-playable
+    'Premieres' row, never a playable episode that Otaku dead-ends on."""
+
+    FUTURE = 4102444800  # 2100-01-01, always in the future
+
+    def _unaired_media(self):
+        return {
+            "idMal": 59193, "id": 178789, "format": "TV", "episodes": None,
+            "status": "NOT_YET_RELEASED",
+            "startDate": {"year": 2026, "month": 7, "day": 6},
+            "title": {"romaji": "Mushoku Tensei III", "english": "Mushoku Tensei III"},
+            "nextAiringEpisode": {"episode": 1, "airingAt": self.FUTURE},
+        }
+
+    def test_not_yet_released_upnext_is_non_playable_premiere_row(self, monkeypatch, captured):
+        h = InfoHandler(1, {"info": "trakt_upnext", "mal_id": "59193"})
+        h.client = FakeClient(self._unaired_media())
+        monkeypatch.setattr(h, "_franchise", lambda m=None: [])
+        h.trakt_upnext()
+        assert len(captured) == 1
+        li = captured[0][1]
+        assert li.label.startswith("Premieres ")
+        assert li.getProperty("IsPlayable") == "false"
+        assert "info=play" not in li.getPath()
+
+    def test_releasing_title_with_unaired_next_episode_is_placeholder(self, monkeypatch, captured):
+        media = _media()
+        media["status"] = "RELEASING"
+        media["nextAiringEpisode"] = {"episode": 1, "airingAt": self.FUTURE}
+        h = InfoHandler(1, {"info": "trakt_upnext", "mal_id": "40748"})
+        h.client = FakeClient(media)
+        monkeypatch.setattr(h, "_franchise", lambda m=None: [])
+        h.trakt_upnext()
+        assert len(captured) == 1
+        li = captured[0][1]
+        assert li.label.startswith("Premieres ")
+        assert li.getProperty("IsPlayable") == "false"
+
+    def test_aired_next_episode_stays_playable(self, monkeypatch, captured):
+        media = _media()  # 7 aired, nextAiringEpisode 8 in the future
+        progress.apply_anilist(101922, 40748, 6, total=26)
+        h = InfoHandler(1, {"info": "trakt_upnext", "mal_id": "40748"})
+        h.client = FakeClient(media)
+        monkeypatch.setattr(h, "_franchise", lambda m=None: [])
+        h.trakt_upnext()
+        assert "episode=7" in captured[0][1].getPath()
+        assert captured[0][1].getProperty("IsPlayable") == "true"
+
+    def test_unaired_upnext_adds_no_request(self, monkeypatch, captured):
+        # One lean read, as before; the placeholder decision uses only that record.
+        h = InfoHandler(1, {"info": "trakt_upnext", "mal_id": "59193"})
+        client = FakeClient(self._unaired_media())
+        h.client = client
+        monkeypatch.setattr(h, "_franchise", lambda m=None: [])
+        h.trakt_upnext()
+        assert getattr(client, "lean_fetches", 0) == 1
+
+    def test_play_of_unaired_episode_does_not_build_otaku_url(self, monkeypatch, captured):
+        h = InfoHandler(1, {"info": "play", "mal_id": "59193", "episode": "1"})
+        h.client = FakeClient(self._unaired_media())
+        monkeypatch.setattr(info_routes, "log_missing_plugin", lambda: None)
+        resolved = []
+        monkeypatch.setattr(xbmcplugin, "setResolvedUrl", lambda handle, ok, li: resolved.append(ok), raising=False)
+        monkeypatch.setattr(info_routes, "resolve_play_path",
+                            lambda **kw: pytest.fail("resolve_play_path must not run for unaired"))
+        assert h.play() is False
+        assert resolved == [False]
+

@@ -386,9 +386,10 @@ def build_episode_item(
     season = int(season or 1)
     episode = int(episode or 1)
     # Prefer the real TMDB episode title for the label ("3. Abrupt Approach");
-    # fall back to SxxExx when TMDB has no name.
+    # fall back to the bare episode number when TMDB has no name ("Episode 3").
+    # No season prefix: the season is already shown by the parent list.
     if not label:
-        label = f"{episode}. {ep_name}" if ep_name else f"S{season:02d}E{episode:02d}"
+        label = f"{episode}. {ep_name}" if ep_name else f"Episode {episode}"
     li = xbmcgui.ListItem(label=label)
     # show_title is the franchise umbrella (display/tvshowtitle). play_title is the
     # per-cour season-specific title used by search-based backends (WNT2/fanime),

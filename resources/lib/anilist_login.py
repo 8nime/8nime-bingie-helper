@@ -39,14 +39,25 @@ class AniListLoginDialog(xbmcgui.WindowXMLDialog):
         except Exception:
             pass
 
+    def _field_text(self):
+        try:
+            return (self.getControl(_TOKEN_EDIT).getText() or "").strip()
+        except Exception:
+            return ""
+
+    def _submit(self):
+        self.token = self._field_text()
+        self.proceed = True
+        self.close()
+
     def onClick(self, controlId):
         if controlId == _AUTHORIZE:
-            try:
-                self.token = (self.getControl(_TOKEN_EDIT).getText() or "").strip()
-            except Exception:
-                self.token = ""
-            self.proceed = True
-            self.close()
+            self._submit()
+        elif controlId == _TOKEN_EDIT:
+            # OK/Select on the field (D-pad route) submits like Save, but never
+            # with an empty field: stay on the dialog so the user can paste.
+            if self._field_text():
+                self._submit()
         elif controlId == _CANCEL:
             self.close()
 

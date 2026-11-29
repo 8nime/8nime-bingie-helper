@@ -98,11 +98,11 @@ msgstr "Advanced"
 
 msgctxt "#32061"
 msgid "Clear API cache"
-msgstr "Clear API cache"
+msgstr "Clear data cache"
 
 msgctxt "#32062"
 msgid "Deletes all cached AniList responses (1 hour TTL). Use if metadata looks stale or after API errors."
-msgstr "Deletes all cached AniList responses (1 hour TTL). Use if metadata looks stale or after API errors."
+msgstr "Deletes all cached AniList responses (data refreshes hourly). Use if metadata looks stale or after API errors."
 
 msgctxt "#32063"
 msgid "Clear expired cache only"
@@ -118,7 +118,7 @@ msgstr "Clear %d cached AniList responses (%s)? Next load will fetch fresh data.
 
 msgctxt "#32066"
 msgid "API cache is already empty"
-msgstr "API cache is already empty"
+msgstr "Data cache is already empty"
 
 msgctxt "#32067"
 msgid "Removed %d expired cache file(s)"

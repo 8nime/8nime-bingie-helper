@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import re
+import time
 from urllib.parse import urlencode, quote_plus
 
 import xbmc
@@ -39,8 +40,10 @@ from resources.lib.playback import (
     OTAKU_FAMILY,
     PLAYBACK_WATCHNIXTOONS2,
     PLAYBACK_FANIME_F,
+    episode_unaired,
     get_playback_key,
     log_missing_plugin,
+    next_airing_at,
     resolve_play_path,
 )
 from resources.lib import season_map, tmdb, wnt2, fanimef, identity, franchise
@@ -79,10 +82,10 @@ _MAX_EPISODES = 5000
 def _sort_descending():
     """Display order for the seasons list + episode lists in More Info.
 
-    Controlled by the `sort_order` setting; defaults to newest-first (desc) so the
-    latest season/episode sits at the top of the list. Anything other than `asc`
-    is treated as desc (matches the settings.xml default)."""
-    return (_ADDON.getSetting("sort_order") or "desc").strip().lower() != "asc"
+    Controlled by the `sort_order` setting; defaults to oldest-first (asc) so Season 1 /
+    Episode 1 sits at the top of the list (matches the settings.xml default). Only an
+    explicit `desc` flips it."""
+    return (_ADDON.getSetting("sort_order") or "asc").strip().lower() == "desc"
 
 
 def _ordered(items):
@@ -473,22 +476,30 @@ class InfoHandler:
             )
         return items
 
-    def _upcoming_item(self, media):
+    def _upcoming_item(self, media, airing_at=None):
         """A single non-playable 'Premieres <date>' row for a not-yet-aired entry.
 
         A NOT_YET_RELEASED season/show has no aired episodes, so its episode list
         comes up empty -- which reads as broken (e.g. Mushoku Tensei S3, premieres
         2026-07-06). Surface a clear upcoming row instead of a blank list. Returns
         None for anything that has aired (the real episode list is used then).
+
+        `airing_at` (unix time of the next unaired episode) gives the premiere date
+        for a releasing title whose next episode is still ahead; otherwise the
+        media's startDate is used.
         """
-        if (media.get("status") or "").upper() != "NOT_YET_RELEASED":
+        if airing_at is None and (media.get("status") or "").upper() != "NOT_YET_RELEASED":
             return None
         months = ("", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                   "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-        start = media.get("startDate") or {}
-        year = start.get("year")
-        month = start.get("month") or 0
-        day = start.get("day") or 0
+        if airing_at:
+            when_t = time.localtime(airing_at)
+            year, month, day = when_t.tm_year, when_t.tm_mon, when_t.tm_mday
+        else:
+            start = media.get("startDate") or {}
+            year = start.get("year")
+            month = start.get("month") or 0
+            day = start.get("day") or 0
         if year and 1 <= month <= 12 and day:
             when = "%s %d, %d" % (months[month], day, year)
         elif year:
@@ -876,6 +887,17 @@ class InfoHandler:
             kwargs["resume_dur"] = point.get("dur") or 0
         return build_episode_item(mal_id, episode, title, total, **kwargs)
 
+    def _upnext_for(self, mal_id, media, episode, title, total, **kwargs):
+        """Play-button row for `episode` of `media`.
+
+        When that episode has not aired (not-yet-premiered title, or the next episode
+        is still in the future) Otaku has nothing to resolve, so return a non-playable
+        'Premieres <date>' row instead of a dead Play. Uses only the media dict.
+        """
+        if episode_unaired(media, episode):
+            return self._upcoming_item(media, airing_at=next_airing_at(media))
+        return self._upnext_item(mal_id, media.get("id"), episode, title, total, **kwargs)
+
     def trakt_upnext(self):
         debuglog.dbg("trakt_upnext PARAMS=%s" % dict(self.params))
         mal_id = self._mal_id()
@@ -895,7 +917,7 @@ class InfoHandler:
         # sequential network) just to populate the Play button.
         viewed_ep, viewed_done, viewed_prog = self._resume_episode(mal_id, media)
         if (viewed_prog > 0 or self._has_resume(media)) and not viewed_done:
-            li = self._upnext_item(mal_id, media.get("id"), viewed_ep, _title(media), self._episode_total(media))
+            li = self._upnext_for(mal_id, media, viewed_ep, _title(media), self._episode_total(media))
             return self._finish([li] if li else [], "episodes")
 
         # MONOLITH (One Piece etc.): one AniList entry, absolute episodes, no real
@@ -904,7 +926,7 @@ class InfoHandler:
         # the Play button).
         if self._is_monolith(media):
             debuglog.dbg("trakt_upnext MONOLITH short-circuit mal=%s ep=%s" % (mal_id, viewed_ep))
-            li = self._upnext_item(mal_id, media.get("id"), viewed_ep, _title(media), self._episode_total(media))
+            li = self._upnext_for(mal_id, media, viewed_ep, _title(media), self._episode_total(media))
             return self._finish([li] if li else [], "episodes")
 
         # The viewed cour is untouched (a sibling season may be the one in progress)
@@ -940,8 +962,8 @@ class InfoHandler:
                 cour, ep = (cours[0] if cours else None), 1
             if cour is not None:
                 cour_media = cour.get("media") or {}
-                li = self._upnext_item(
-                    cour.get("mal_id"), cour_media.get("id"), ep, show_title,
+                li = self._upnext_for(
+                    cour.get("mal_id"), cour_media, ep, show_title,
                     self._episode_total(cour_media),
                     season=cour.get("season") or 1, play_title=_title(cour_media),
                 )
@@ -949,7 +971,7 @@ class InfoHandler:
 
         # Non-franchise: resume the viewed title (ep 1 when nothing is watched).
         total = media.get("episodes") or viewed_ep
-        li = self._upnext_item(mal_id, media.get("id"), viewed_ep, show_title, total)
+        li = self._upnext_for(mal_id, media, viewed_ep, show_title, total)
         return self._finish([li] if li else [], "episodes")
 
     def _record_watched(self, mal_id, media, episode, is_movie):
@@ -1000,6 +1022,13 @@ class InfoHandler:
         if not is_movie and not episode and media:
             resume_ep, _, _ = self._resume_episode(mal_id, media)
             episode = str(resume_ep)
+
+        if not is_movie and media and episode_unaired(media, episode):
+            xbmcplugin.setResolvedUrl(self.handle, False, xbmcgui.ListItem())
+            xbmcgui.Dialog().notification(
+                "8nime", "This episode has not aired yet.",
+                xbmcgui.NOTIFICATION_INFO, 4000)
+            return False
 
         path = resolve_play_path(
             media=media,

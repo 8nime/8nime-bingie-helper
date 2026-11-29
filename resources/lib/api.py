@@ -8,7 +8,7 @@ import xbmcaddon
 
 from resources.lib.auth import get_anilist_token, has_anilist_token
 from resources.lib import resume, progress as progress_store
-from resources.lib import favorites, perf
+from resources.lib import favorites, hidden, perf, store
 from resources.lib.cache import ApiCache, get_api_cache
 from resources.lib.constants import ANILIST_API
 
@@ -19,6 +19,9 @@ _FRANCHISE_CACHE = {}
 _SESSION = None
 # Continue Watching: how many recent progress/resume entries are resolved (see next_up).
 _NEXT_UP_MAX_CANDIDATES = 24
+# AniList list statuses that belong in Continue Watching. Records with NO recorded status
+# (local-only resume points / progress, or titles never synced) are kept as before.
+_CONTINUE_WATCHING_STATUSES = frozenset({"CURRENT", "REPEATING"})
 
 
 def _requests():
@@ -264,6 +267,7 @@ query ($userId: Int) {
         lists {
             entries {
                 progress
+                status
                 updatedAt
                 media { id idMal episodes }
             }
@@ -553,6 +557,56 @@ def take_refresh_jobs(limit=1):
     return _CACHE.take_refresh_jobs(limit)
 
 
+def _list_status_path():
+    return store.store_path("list_status.json")
+
+
+def _list_statuses():
+    """{anilist_id: AniList list status} from the last boot/login sync (and played episodes)."""
+    raw = store.read_json(_list_status_path(), {}) or {}
+    out = {}
+    for key, val in raw.items():
+        if str(key).isdigit() and val:
+            out[int(key)] = str(val).upper()
+    return out
+
+
+def _save_list_statuses(statuses):
+    store.atomic_write_json(_list_status_path(), {str(k): v for k, v in statuses.items()})
+
+
+def _record_list_status(anilist_id, status):
+    """Keep the status file in step with a played episode (CURRENT/COMPLETED) until the next sync."""
+    try:
+        statuses = _list_statuses()
+        statuses[int(anilist_id)] = str(status).upper()
+        _save_list_statuses(statuses)
+    except (TypeError, ValueError):
+        pass
+
+
+def _aired_episode_count(media):
+    """Episodes aired so far, or 0 when unknown. An airing show has nextAiringEpisode: the
+    episode before that one is the newest aired. Otherwise the full episode count applies."""
+    next_ep = (media.get("nextAiringEpisode") or {}).get("episode")
+    if next_ep:
+        return max(int(next_ep) - 1, 0)
+    return int(media.get("episodes") or 0)
+
+
+def continue_progress(anilist_id):
+    """Episodes finished for Continue Watching: the progress store's value, or, for a title with
+    only a mid-episode resume point, the episode before it. Shared by next_up and the hide action
+    so a hidden title's mark is measured the same way it is later compared."""
+    prog = progress_store.progress_of(anilist_id)
+    if prog > 0:
+        return prog
+    point = resume.get(anilist_id)
+    if point:
+        return max(0, int(point.get("ep") or 1) - 1)
+    return 0
+
+
 def clear_user_state_caches():
     """Invalidate only the viewer's list state (MediaList entries + list collections).
 
@@ -569,6 +623,67 @@ def clear_all_caches(expired_only=False):
     _MEDIA_CACHE.clear()
     _FRANCHISE_CACHE.clear()
     return removed
+
+
+def _as_int(value):
+    try:
+        return int(value) if value not in (None, "") else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _title_matcher(mal_id, anilist_id):
+    """Predicate over a cache entry's saved query variables: True when they name this title
+    (by MAL id, or by AniList id as `id`, `mediaId` or inside an `ids` batch)."""
+    def _same(value, wanted):
+        return wanted is not None and value is not None and str(value) == str(wanted)
+
+    def match(variables):
+        if not isinstance(variables, dict):
+            return False
+        if _same(variables.get("idMal"), mal_id):
+            return True
+        if anilist_id is None:
+            return False
+        if _same(variables.get("id"), anilist_id) or _same(variables.get("mediaId"), anilist_id):
+            return True
+        ids = variables.get("ids")
+        return isinstance(ids, list) and any(_same(i, anilist_id) for i in ids)
+
+    return match
+
+
+def clear_title_caches(mal_id=None, anilist_id=None):
+    """Drop ONLY one title's cached data: its media detail / lean entries, its franchise, and the
+    viewer's list-entry state for it. Browse rows and every other title stay cached, so the next
+    Home visit does not reload from scratch. No network: the missing id is looked up locally.
+    Returns the number of disk cache files removed."""
+    mal = _as_int(mal_id)
+    aid = _as_int(anilist_id)
+    if mal is None and aid is None:
+        return 0
+    if aid is None:
+        aid = _as_int((_MEDIA_CACHE.get(mal) or {}).get("id")) if mal is not None else None
+        if aid is None:
+            for cand in progress_store.recent_anilist_ids(limit=100000):
+                if _as_int((progress_store.get(cand) or {}).get("mal_id")) == mal:
+                    aid = cand
+                    break
+    if mal is None:
+        for media in _MEDIA_CACHE.values():
+            if _as_int((media or {}).get("id")) == aid:
+                mal = _as_int(media.get("idMal"))
+                break
+        if mal is None:
+            mal = _as_int((progress_store.get(aid) or {}).get("mal_id"))
+    if mal is not None:
+        _MEDIA_CACHE.pop(mal, None)
+        _FRANCHISE_CACHE.pop(mal, None)
+    if aid is not None:
+        for key, media in list(_MEDIA_CACHE.items()):
+            if _as_int((media or {}).get("id")) == aid:
+                _MEDIA_CACHE.pop(key, None)
+    return _CACHE.clear_matching(_title_matcher(mal, aid))
 
 
 # Fields that change on every fetch without any visible edit (countdowns, popularity counters).
@@ -975,6 +1090,7 @@ class AniListClient:
         if not data:
             return 0
         docs = {}
+        statuses = {}
         collection = data.get("MediaListCollection") or {}
         for mlist in collection.get("lists") or []:
             for entry in mlist.get("entries") or []:
@@ -982,6 +1098,8 @@ class AniListClient:
                 anilist_id = media.get("id")
                 if not anilist_id:
                     continue
+                if entry.get("status"):
+                    statuses[int(anilist_id)] = str(entry["status"]).upper()
                 docs[int(anilist_id)] = {
                     "mal_id": media.get("idMal"),
                     "total": int(media.get("episodes") or 0),
@@ -991,6 +1109,7 @@ class AniListClient:
                 }
         if docs:
             progress_store.replace_all(docs)
+            _save_list_statuses(statuses)  # the whole list, so a full replace is correct
             # Reconcile local resume points against the sync: if the synced progress now
             # covers a resumed episode AND that completion is more recent than the local
             # resume point, the user finished it elsewhere -> clear the stale point so Play
@@ -1034,19 +1153,30 @@ class AniListClient:
           1) in-progress entries from the unified progress store (AniList progress
              synced at boot + local completions, keyed by AniList id),
           2) mid-episode resume points (started, no episode finished yet).
-        Deduped by mal_id, recency-ordered, caught-up shows dropped."""
+        Dropped: titles whose AniList list status is not CURRENT/REPEATING (PAUSED, DROPPED,
+        COMPLETED, PLANNING), titles the user hid (hidden.py) until they watch further, and
+        titles with nothing new to watch (progress already covers every episode aired so
+        far). Deduped by mal_id, recency-ordered."""
         items, seen = [], set()
 
         def _add(media, prog):
             mal = media.get("idMal") if media else None
             if not mal or int(mal) in seen:
                 return
-            total = int(media.get("episodes") or 0)
-            if total and prog >= total:
+            aired = _aired_episode_count(media)
+            if aired and prog >= aired:
                 return
             media["_progress"] = prog
             items.append(media)
             seen.add(int(mal))
+
+        statuses = _list_statuses()
+
+        def _eligible(anilist_id):
+            status = statuses.get(int(anilist_id))
+            if status is not None and status not in _CONTINUE_WATCHING_STATUSES:
+                return False
+            return not hidden.is_hidden(anilist_id, continue_progress(anilist_id))
 
         # Collect candidates first, then resolve every uncached media in ONE batched
         # request. Per-item get_media() paid a heavy detail query + the 0.35s throttle
@@ -1055,12 +1185,12 @@ class AniListClient:
         for anilist_id in progress_store.recent_anilist_ids():
             doc = progress_store.get(anilist_id) or {}
             prog = int(doc.get("progress") or 0)
-            if prog <= 0:
+            if prog <= 0 or not _eligible(anilist_id):
                 continue
             candidates.append((anilist_id, doc.get("mal_id"), prog))
         for anilist_id in resume.recent_anilist_ids():
             point = resume.get(anilist_id)
-            if point:
+            if point and _eligible(anilist_id):
                 # in-progress episode N -> completed up to N-1 (the seek resumes in N)
                 candidates.append((anilist_id, None, max(0, int(point.get("ep") or 1) - 1)))
 
@@ -1079,6 +1209,8 @@ class AniListClient:
                     media = fetched.get(int(anilist_id))
                 except (TypeError, ValueError):
                     media = None
+            if media is None:
+                continue
             _add(media, prog)
         return items
 
@@ -1093,7 +1225,8 @@ class AniListClient:
         server = [e["media"] for e in entries if e.get("media")]
         server_ids = {int(m.get("id") or 0) for m in server}
         kept = [m for m in server if overrides.get(int(m.get("id") or 0)) is not False]
-        add_ids = [i for i, want in overrides.items() if want and i not in server_ids]
+        wanted = [i for i, want in overrides.items() if want] + [i for i in favorites.pinned() if overrides.get(i) is not False]
+        add_ids = [i for i in dict.fromkeys(wanted) if i not in server_ids]
         extra = []
         if add_ids:
             got = self.get_media_many(add_ids)
@@ -1152,6 +1285,8 @@ class AniListClient:
         local_rating = favorites.local_rating(media_id)
         if local_fav is not None:
             state["planning"] = local_fav
+        elif favorites.is_pinned(media_id):
+            state["planning"] = True
         if local_rating is not None:
             state["rating"] = local_rating
         return state
@@ -1226,19 +1361,27 @@ class AniListClient:
         """Favourite / like / dislike / reset, LOCAL-FIRST and instant: the decision is stored
         locally (see favorites.py) and queued; the boot service reconciles it with AniList in
         the background. Like adds to favourites, dislike removes from them. No network here."""
-        if not self.has_token():
-            return False, "not_logged_in"
         media = self.get_media_lean(mal_id=int(mal_id))
         if not media or not media.get("id"):
             return False, "no_media"
         mid, mal = int(media["id"]), int(mal_id)
+        queue = self.has_token()          # no account: everything stays on this device (no sync queue)
         if sync_type in ("favorites", "watchlist"):
             current = favorites.local_favorite(mid)
             if current is None:
                 entry = self._entry(mid) or {}
-                current = (entry.get("status") or "").upper() == "PLANNING"
-            favorites.set_favorite(mid, mal, not current)
+                current = (entry.get("status") or "").upper() == "PLANNING" or favorites.is_pinned(mid)
+            favorites.set_favorite(mid, mal, not current, queue=queue)
             return True, ("removed" if current else "added")
+        if not queue:
+            if sync_type not in ("like", "dislike", "reset"):
+                return False, "unknown"
+            if sync_type == "reset":
+                favorites.reset(mid, mal, queue=False)
+            else:
+                favorites.set_favorite(mid, mal, sync_type == "like", queue=False)
+                favorites.set_rating(mid, mal, sync_type, 0, queue=False)
+            return True, sync_type
         if sync_type == "like":
             favorites.set_favorite(mid, mal, True)
             favorites.set_rating(mid, mal, "like", 85.0)
@@ -1256,41 +1399,57 @@ class AniListClient:
         """Send ONE queued favourites job to AniList (boot service). True = done / nothing to do."""
         mid, op = int(job["id"]), job["op"]
         clear_user_state_caches()                 # decide from AniList's current state, not a cached one
+        entry = self._entry(mid) or {}            # fresh: the caches were just cleared
+        status = (entry.get("status") or "").upper()
+        # AniList is only ever written to ADD a brand-new entry, or to clear what we ourselves put
+        # there. A title the user is watching / has finished / dropped keeps its status, progress
+        # and score untouched: its My List membership or rating is held locally (favorites.py).
         if op == "fav":
-            entry_id = self._planning_entry_id(mid, fresh=True)
             if job.get("value"):
-                if entry_id:
+                if status == "PLANNING":
+                    return True
+                if entry:
+                    favorites.pin(mid, job.get("mal_id"))
                     return True
                 data = self._post("""
                     mutation ($mediaId: Int, $status: MediaListStatus) {
                         SaveMediaListEntry(mediaId: $mediaId, status: $status) { id status }
                     }""", {"mediaId": mid, "status": "PLANNING"})
                 return bool((data or {}).get("SaveMediaListEntry"))
-            if not entry_id:
+            favorites.unpin(mid)
+            if status == "PLANNING" and not (entry.get("progress") or 0) and not (entry.get("score") or 0):
+                data = self._post("""
+                    mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }""", {"id": int(entry["id"])})
+                return bool(((data or {}).get("DeleteMediaListEntry") or {}).get("deleted"))
+            return True
+        if op == "score":
+            if not entry:
+                # not on the user's list: don't create an entry just to hold a rating
+                favorites.keep_rating(mid, "like" if float(job["value"]) >= 60 else "dislike")
                 return True
             data = self._post("""
-                mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }""", {"id": int(entry_id)})
-            return bool(((data or {}).get("DeleteMediaListEntry") or {}).get("deleted"))
-        if op == "score":
-            existing = self._entry(mid) or {}
-            status = existing.get("status")
-            if not status:
-                media = self.get_media_lean(anilist_id=mid) or {}
-                status = "COMPLETED" if (media.get("format") or "").upper() in ("MOVIE", "ONE_SHOT") else "CURRENT"
-            data = self._post("""
-                mutation ($mediaId: Int, $score: Float, $status: MediaListStatus) {
-                    SaveMediaListEntry(mediaId: $mediaId, score: $score, status: $status) {
+                mutation ($mediaId: Int, $score: Float) {
+                    SaveMediaListEntry(mediaId: $mediaId, score: $score) {
                         id status progress score(format: POINT_100)
                     }
-                }""", {"mediaId": mid, "score": float(job["value"]), "status": status})
+                }""", {"mediaId": mid, "score": float(job["value"])})
             return bool((data or {}).get("SaveMediaListEntry"))
         if op == "reset":
-            entry_id = self._entry_id(mid)
-            if not entry_id:
+            favorites.unpin(mid)
+            favorites.forget_rating(mid)
+            if not entry:
                 return True
-            data = self._post("""
-                mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }""", {"id": int(entry_id)})
-            return bool(((data or {}).get("DeleteMediaListEntry") or {}).get("deleted"))
+            if status == "PLANNING" and not (entry.get("progress") or 0):
+                data = self._post("""
+                    mutation ($id: Int) { DeleteMediaListEntry(id: $id) { deleted } }""", {"id": int(entry["id"])})
+                return bool(((data or {}).get("DeleteMediaListEntry") or {}).get("deleted"))
+            if entry.get("score"):                # keep status + progress, clear only the rating
+                data = self._post("""
+                    mutation ($mediaId: Int) {
+                        SaveMediaListEntry(mediaId: $mediaId, score: 0) { id score }
+                    }""", {"mediaId": mid})
+                return bool((data or {}).get("SaveMediaListEntry"))
+            return True
         return True                                # unknown op: drop it rather than retry forever
 
     def sync_media_score(self, mal_id, sync_type):
@@ -1432,7 +1591,10 @@ class AniListClient:
         # every episode play, and nuking the cache each time made the whole UI re-fetch
         # constantly. The local progress store (progress.py) gives immediate watched/
         # continue-watching feedback; AniList-side reads catch up within the TTL.
-        return bool((data or {}).get("SaveMediaListEntry")), "progress"
+        saved = bool((data or {}).get("SaveMediaListEntry"))
+        if saved:
+            _record_list_status(media_id, status)
+        return saved, "progress"
 
     def random_pick(self, variables, trending=False, pool_size=25):
         variables = dict(variables)

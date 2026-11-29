@@ -474,9 +474,18 @@ class TestBuildCrewItem:
 # build_episode_item
 # ---------------------------------------------------------------------------
 class TestBuildEpisodeItem:
-    def test_label_defaults_to_sxxeyy(self):
+    def test_label_defaults_to_episode_number(self):
         li = build_episode_item(40748, 3, "Demon Slayer", total_eps=7)
-        assert "S01E03" in li.label
+        assert li.label == "Episode 3"
+
+    def test_fallback_label_has_no_season_prefix(self):
+        li = build_episode_item(40748, 5, "Demon Slayer", season=2)
+        assert li.label == "Episode 5"
+        assert "S02" not in li.label
+
+    def test_real_title_beats_number_fallback(self):
+        li = build_episode_item(40748, 5, "Demon Slayer", ep_name="Hashira Trials")
+        assert li.label == "5. Hashira Trials"
 
     def test_label_uses_ep_name_when_provided(self):
         li = build_episode_item(40748, 1, "Demon Slayer", ep_name="Flame Hashira")

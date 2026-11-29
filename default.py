@@ -6,8 +6,14 @@ import xbmc
 import xbmcaddon
 import xbmcgui
 
-from resources.lib import art_overrides, identity, perf
-from resources.lib.api import AniListClient, clear_all_caches, clear_user_state_caches
+from resources.lib import art_overrides, hidden, identity, perf
+from resources.lib.api import (
+    AniListClient,
+    clear_all_caches,
+    clear_title_caches,
+    clear_user_state_caches,
+    continue_progress,
+)
 from resources.lib.cache import format_cache_size, get_api_cache
 from resources.lib.listitems import _clean_description, _title
 from resources.lib.window_state import bump_widget_reload
@@ -80,9 +86,32 @@ def _busy_close():
     xbmc.executebuiltin("Dialog.Close(busydialognocancel)")
 
 
-def _refresh_views():
-    """Bust caches + force a re-fetch, holding the spinner across the async refresh."""
-    clear_all_caches(expired_only=False)
+def _title_ids(args):
+    """(mal_id, anilist_id) named by the skin args, resolved OFFLINE (no network). Either may be
+    None: a surrogate or Fribb tmdb_id resolves through the local index, a mal_id is taken as is."""
+    mal = args.get("mal_id")
+    mal = int(mal) if mal and str(mal).isdigit() else None
+    anilist = args.get("anilist_id")
+    anilist = int(anilist) if anilist and str(anilist).isdigit() else None
+    tmdb = args.get("tmdb_id")
+    if (mal is None or anilist is None) and str(tmdb or "").isdigit():
+        ids = identity.reverse_ids(int(tmdb), args.get("season")) or {}
+        mal = mal if mal is not None else ids.get("mal")
+        anilist = anilist if anilist is not None else ids.get("anilist")
+    return (int(mal) if mal is not None else None,
+            int(anilist) if anilist is not None else None)
+
+
+def _refresh_views(args=None):
+    """Bust caches + force a re-fetch, holding the spinner across the async refresh.
+
+    A title's own refresh (args name the title) drops only that title's cache entries, so the
+    rows keep their cached data. Without a title, everything is cleared as before."""
+    mal_id, anilist_id = _title_ids(args or {})
+    if mal_id is not None or anilist_id is not None:
+        clear_title_caches(mal_id=mal_id, anilist_id=anilist_id)
+    else:
+        clear_all_caches(expired_only=False)
     bump_widget_reload()
     xbmc.executebuiltin("Container.Refresh")
     xbmc.sleep(_REFRESH_SETTLE_MS)
@@ -112,21 +141,13 @@ def sync_trakt_rating(args):
     if sync_type == "cache_refresh":
         _busy_open()
         try:
-            _refresh_views()
+            _refresh_views(args)
         finally:
             _busy_close()
         return
 
     client = AniListClient()
-    if not client.has_token():
-        xbmcgui.Dialog().notification(
-            ADDON.getAddonInfo("name"),
-            "Add an AniList token in helper settings to rate titles.",
-            xbmcgui.NOTIFICATION_WARNING,
-            4000,
-        )
-        return
-
+    # No AniList account needed: favourites / ratings are kept locally and only synced when connected.
     # The skin sends the item's tmdb_id (real Fribb id or our surrogate), NOT a
     # mal_id, so reverse-map it to the AniList entry before scoring (gap G2).
     mal_id = identity.resolve_mal_id(args, client)
@@ -153,7 +174,7 @@ def sync_trakt_rating(args):
     if not ok:
         xbmcgui.Dialog().notification(
             ADDON.getAddonInfo("name"),
-            "Could not update AniList rating.",
+            "Could not save your rating.",
             xbmcgui.NOTIFICATION_ERROR,
             3500,
         )
@@ -197,9 +218,25 @@ def refresh_details(args):
     """
     _busy_open()
     try:
-        _refresh_views()
+        _refresh_views(args)
     finally:
         _busy_close()
+
+
+def hide_continue(args):
+    """Continue Watching 'Remove': hide the title until the user watches past its current progress."""
+    client = AniListClient()
+    mal_id = identity.resolve_mal_id(args, client)
+    if not mal_id:
+        return
+    media = client.get_media_lean(mal_id=int(mal_id)) or {}
+    anilist_id = media.get("id")
+    if not anilist_id:
+        return
+    hidden.hide(anilist_id, continue_progress(anilist_id))
+    # Deferred reload (same pattern as sync_trakt_rating): the widget row drops the title once the
+    # dialog/menu has closed, and the reload runs through the bump_reload action below.
+    xbmc.executebuiltin('AlarmClock(8nime_reload,"RunScript(plugin.video.8nime.bingie.helper,action=bump_reload)",00:12,silent)')
 
 
 def _merge_query(url, updates):
@@ -315,6 +352,9 @@ def main():
         return
     if args.get("action") == "bump_reload":
         bump_widget_reload()
+        return
+    if args.get("action") == "hide_continue":
+        hide_continue(args)
         return
     if args.get("action") == "catfilter":
         category_filter(args)

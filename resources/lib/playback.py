@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import time
 from urllib.parse import urlencode
 
 import xbmc
@@ -200,6 +201,36 @@ def play_episode_path(mal_id, episode, title=None, is_movie=False):
     return None
 
 
+def episode_unaired(media, episode=None, now=None):
+    """True when there is nothing to play yet for this title/episode.
+
+    A NOT_YET_RELEASED title has no aired episodes at all. For a releasing title,
+    AniList's nextAiringEpisode marks the first unaired episode: episode N with
+    N >= that number and an airingAt still in the future has not aired, and Otaku
+    dead-ends on it. Reads only the media dict -- no request.
+    """
+    if not media:
+        return False
+    if (media.get("status") or "").upper() == "NOT_YET_RELEASED":
+        return True
+    try:
+        episode = int(episode or 0)
+    except (TypeError, ValueError):
+        episode = 0
+    nxt = media.get("nextAiringEpisode") or {}
+    next_ep = int(nxt.get("episode") or 0)
+    airing_at = int(nxt.get("airingAt") or 0)
+    if not episode or not next_ep or not airing_at or episode < next_ep:
+        return False
+    return airing_at > (time.time() if now is None else now)
+
+
+def next_airing_at(media):
+    """Unix airing time of the next unaired episode, or None."""
+    nxt = (media or {}).get("nextAiringEpisode") or {}
+    return int(nxt.get("airingAt") or 0) or None
+
+
 def resolve_play_path(media=None, mal_id=None, episode=None, title=None, is_movie=False):
     mal_id = mal_id or (media.get("idMal") if media else None)
     title = title or _title_from_media(media)
@@ -208,6 +239,11 @@ def resolve_play_path(media=None, mal_id=None, episode=None, title=None, is_movi
             episode = int(episode)
         except (TypeError, ValueError):
             episode = None
+
+    # Unaired (not-yet-premiered title, or the next episode is still in the future):
+    # there is no stream to resolve, so don't hand Otaku a dead URL.
+    if media and episode_unaired(media, episode):
+        return None
 
     if is_movie or (media and _is_movie(media)):
         return play_movie_path(media or {"idMal": mal_id}, title=title)

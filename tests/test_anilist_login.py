@@ -65,3 +65,75 @@ class TestLogout:
         monkeypatch.setattr(auth, "clear_anilist_token", lambda: cleared.setdefault("done", True))
         assert anilist_login.logout() is False
         assert "done" not in cleared
+
+
+class _Field:
+    def __init__(self, text):
+        self._text = text
+
+    def getText(self):
+        return self._text
+
+
+def _make_dialog(monkeypatch, text):
+    dlg = anilist_login.AniListLoginDialog("anilist_login.xml", "", "Default", "1080i")
+    closed = {}
+    monkeypatch.setattr(dlg, "getControl", lambda cid: _Field(text))
+    monkeypatch.setattr(dlg, "close", lambda: closed.setdefault("closed", True))
+    return dlg, closed
+
+
+class TestDialogSubmit:
+    def test_save_button_submits_token(self, monkeypatch):
+        dlg, closed = _make_dialog(monkeypatch, "  TKN  ")
+        dlg.onClick(1002)
+        assert (dlg.proceed, dlg.token, closed) == (True, "TKN", {"closed": True})
+
+    def test_ok_on_field_with_text_submits_like_save(self, monkeypatch):
+        dlg, closed = _make_dialog(monkeypatch, "  TKN  ")
+        dlg.onClick(1001)
+        assert (dlg.proceed, dlg.token, closed) == (True, "TKN", {"closed": True})
+
+    def test_ok_on_empty_field_does_not_submit(self, monkeypatch):
+        dlg, closed = _make_dialog(monkeypatch, "   ")
+        dlg.onClick(1001)
+        assert dlg.proceed is False
+        assert closed == {}
+
+    def test_cancel_closes_without_proceeding(self, monkeypatch):
+        dlg, closed = _make_dialog(monkeypatch, "TKN")
+        dlg.onClick(1003)
+        assert dlg.proceed is False
+        assert closed == {"closed": True}
+
+
+class TestDialogFocusXml:
+    """The D-pad route 1001 -> Save -> Cancel must exist in the skin XML."""
+
+    @staticmethod
+    def _controls():
+        import os
+        import xml.etree.ElementTree as ET
+        path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "resources", "skins", "Default", "1080i", "anilist_login.xml",
+        )
+        root = ET.parse(path).getroot()
+        out = {}
+        for el in root.iter("control"):
+            if el.get("id"):
+                out[el.get("id")] = el
+        return out
+
+    def _nav(self, cid, tag):
+        el = self._controls()[cid].find(tag)
+        return el.text if el is not None else None
+
+    def test_field_moves_down_to_save(self):
+        assert self._nav("1001", "ondown") == "1002"
+
+    def test_save_and_cancel_navigation(self):
+        assert self._nav("1002", "onup") == "1001"
+        assert self._nav("1003", "onup") == "1001"
+        assert self._nav("1002", "onright") == "1003"
+        assert self._nav("1003", "onleft") == "1002"

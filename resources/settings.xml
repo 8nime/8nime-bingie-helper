@@ -36,7 +36,7 @@
         </setting>
         <setting id="sort_order" type="string" label="32025" help="32026">
           <level>0</level>
-          <default>desc</default>
+          <default>asc</default>
           <constraints>
             <options>
               <option label="32027">desc</option>

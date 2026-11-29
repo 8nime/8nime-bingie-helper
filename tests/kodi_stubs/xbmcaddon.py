@@ -12,7 +12,7 @@ _DEFAULTS = {
     "plugin.video.8nime.bingie.helper": {
         "title_language": "english",
         "playback_plugin": "otaku",
-        "sort_order": "desc",
+        "sort_order": "asc",
     },
 }
 

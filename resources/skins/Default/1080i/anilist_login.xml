@@ -68,6 +68,7 @@
             <label>Token</label>
             <hinttext>Paste your AniList token</hinttext>
             <pulseonselect>no</pulseonselect>
+            <ondown>1002</ondown>
         </control>
 
         <!-- Buttons -->
@@ -89,6 +90,9 @@
                 <textcolor>FFFFFFFF</textcolor>
                 <focusedcolor>FF000000</focusedcolor>
                 <label>Save token</label>
+                <onup>1001</onup>
+                <onleft>1003</onleft>
+                <onright>1003</onright>
             </control>
             <control type="button" id="1003">
                 <width>280</width>
@@ -99,6 +103,9 @@
                 <align>center</align>
                 <textcolor>FFFFFFFF</textcolor>
                 <label>Cancel</label>
+                <onup>1001</onup>
+                <onleft>1002</onleft>
+                <onright>1002</onright>
             </control>
         </control>
     </controls>

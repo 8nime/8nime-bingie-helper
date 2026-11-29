@@ -26,6 +26,8 @@ def _load():
     data = store.read_json(_path(), {}) or {}
     data.setdefault("items", {})
     data.setdefault("queue", [])
+    data.setdefault("pinned", {})     # My List members AniList cannot hold (non-PLANNING entry / no account)
+    data.setdefault("ratings", {})    # likes/dislikes AniList has no entry to hold
     return data
 
 
@@ -40,8 +42,45 @@ def local_favorite(anilist_id):
 
 
 def local_rating(anilist_id):
-    item = _load()["items"].get(str(anilist_id))
-    return None if not item else item.get("rating")
+    data = _load()
+    item = data["items"].get(str(anilist_id))
+    if item and item.get("rating") is not None:
+        return item.get("rating")
+    return data["ratings"].get(str(anilist_id))
+
+
+def pinned():
+    """{anilist_id: mal_id} of titles on My List that live only here (see process_job)."""
+    return {int(k): v for k, v in _load()["pinned"].items()}
+
+
+def is_pinned(anilist_id):
+    return str(int(anilist_id)) in _load()["pinned"]
+
+
+def pin(anilist_id, mal_id):
+    data = _load()
+    data["pinned"][str(int(anilist_id))] = mal_id
+    _save(data)
+
+
+def unpin(anilist_id):
+    data = _load()
+    if data["pinned"].pop(str(int(anilist_id)), None) is not None:
+        _save(data)
+
+
+def keep_rating(anilist_id, label):
+    """Remember a like/dislike locally when AniList has no list entry to hold it."""
+    data = _load()
+    data["ratings"][str(int(anilist_id))] = label
+    _save(data)
+
+
+def forget_rating(anilist_id):
+    data = _load()
+    if data["ratings"].pop(str(int(anilist_id)), None) is not None:
+        _save(data)
 
 
 def favorite_overrides():
@@ -67,25 +106,46 @@ def _enqueue(data, anilist_id, mal_id, op, value):
     data["queue"] = keep
 
 
-def set_favorite(anilist_id, mal_id, want):
+def set_favorite(anilist_id, mal_id, want, queue=True):
+    """queue=False is the no-account mode: only the local pinned list changes, nothing is synced."""
     data = _load()
-    item = data["items"].setdefault(str(int(anilist_id)), {})
+    key = str(int(anilist_id))
+    if not queue:
+        if want:
+            data["pinned"][key] = mal_id
+        else:
+            data["pinned"].pop(key, None)
+        _save(data)
+        return
+    item = data["items"].setdefault(key, {})
     item["mal_id"], item["fav"] = mal_id, bool(want)
     _enqueue(data, anilist_id, mal_id, "fav", bool(want))
     _save(data)
 
 
-def set_rating(anilist_id, mal_id, label, score):
+def set_rating(anilist_id, mal_id, label, score, queue=True):
     data = _load()
-    item = data["items"].setdefault(str(int(anilist_id)), {})
+    key = str(int(anilist_id))
+    if not queue:
+        data["ratings"][key] = label
+        _save(data)
+        return
+    item = data["items"].setdefault(key, {})
     item["mal_id"], item["rating"] = mal_id, label
     _enqueue(data, anilist_id, mal_id, "score", float(score))
     _save(data)
 
 
-def reset(anilist_id, mal_id):
+def reset(anilist_id, mal_id, queue=True):
     data = _load()
-    data["items"][str(int(anilist_id))] = {"mal_id": mal_id, "fav": False, "rating": ""}
+    key = str(int(anilist_id))
+    data["pinned"].pop(key, None)
+    data["ratings"].pop(key, None)
+    if not queue:
+        data["items"].pop(key, None)
+        _save(data)
+        return
+    data["items"][key] = {"mal_id": mal_id, "fav": False, "rating": ""}
     _enqueue(data, anilist_id, mal_id, "reset", None)
     _save(data)
 
