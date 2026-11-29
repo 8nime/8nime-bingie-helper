@@ -22,6 +22,8 @@ _NEXT_UP_MAX_CANDIDATES = 24
 # AniList list statuses that belong in Continue Watching. Records with NO recorded status
 # (local-only resume points / progress, or titles never synced) are kept as before.
 _CONTINUE_WATCHING_STATUSES = frozenset({"CURRENT", "REPEATING"})
+# Max AniList progress writes per sync_progress call (boot / login); the rest retry next sync.
+_SYNC_PUSH_CAP = 10
 
 
 def _requests():
@@ -1107,6 +1109,9 @@ class AniListClient:
                     "watched": {},
                     "ts": float(entry.get("updatedAt") or 0),
                 }
+        # Decide the pushes BEFORE the merge: afterwards the local store holds max(local, AniList)
+        # and the "local is ahead" information is gone.
+        ahead = self._local_ahead_of(docs)
         if docs:
             progress_store.replace_all(docs)
             _save_list_statuses(statuses)  # the whole list, so a full replace is correct
@@ -1124,7 +1129,58 @@ class AniListClient:
                 if (int(point.get("ep") or 0) <= int(doc.get("progress") or 0)
                         and float(doc.get("ts") or 0) > float(point.get("ts") or 0)):
                     resume.clear(anilist_id)
+        self._push_local_progress(ahead)
         return len(docs)
+
+    @staticmethod
+    def _local_ahead_of(anilist_docs):
+        """[(anilist_id, local_progress)] for titles the local store is ahead on, most recent first.
+
+        Ahead = local progress above AniList's (or AniList has no entry for it). A missing entry
+        only counts when the local doc has explicit local watch marks: those are written solely by
+        local playback (progress_store.mark_watched), so a doc without them was mirrored from
+        AniList and a title the user removed there must not be re-created."""
+        ahead = []
+        for anilist_id in progress_store.recent_anilist_ids(limit=10 ** 9):
+            doc = progress_store.get(anilist_id) or {}
+            local = int(doc.get("progress") or 0)
+            remote_doc = anilist_docs.get(int(anilist_id))
+            if remote_doc is None:
+                if not doc.get("watched"):
+                    continue
+                remote = 0
+            else:
+                remote = int(remote_doc.get("progress") or 0)
+            if local > remote:
+                ahead.append((int(anilist_id), local))
+        return ahead
+
+    def _push_local_progress(self, ahead):
+        """Advance AniList to the local progress for up to _SYNC_PUSH_CAP titles. Anything beyond
+        the cap stays local (still ahead) and is retried by the next sync."""
+        if not ahead:
+            return 0
+        # Judge against AniList's current entries, not a cached MediaList read. update_progress
+        # never lowers AniList, so a stale read can only cause a skipped push, never a regression.
+        clear_user_state_caches()
+        pushed = 0
+        for anilist_id, progress in ahead[:_SYNC_PUSH_CAP]:
+            try:
+                ok, _status = self.update_progress(anilist_id, progress)
+            except Exception:
+                continue  # best effort: one failing title must not abort the sync
+            if ok:
+                pushed += 1
+        return pushed
+
+    def migrate_local_to_account(self):
+        """After an AniList login: queue the favourites / ratings made while logged out. Only enqueues
+        (no network); the background queue sends them one per tick. Returns the number queued."""
+        if not self.has_token():
+            return 0
+        queued = favorites.enqueue_migration()
+        clear_user_state_caches()  # the next list read reflects the account, not the logged-out state
+        return queued
 
     def _list_entries(self, status, sort, use_cache=True):
         if not has_anilist_token():
@@ -1407,6 +1463,7 @@ class AniListClient:
         if op == "fav":
             if job.get("value"):
                 if status == "PLANNING":
+                    favorites.unpin(mid)          # AniList holds it now; no local copy to shadow it
                     return True
                 if entry:
                     favorites.pin(mid, job.get("mal_id"))
@@ -1415,7 +1472,10 @@ class AniListClient:
                     mutation ($mediaId: Int, $status: MediaListStatus) {
                         SaveMediaListEntry(mediaId: $mediaId, status: $status) { id status }
                     }""", {"mediaId": mid, "status": "PLANNING"})
-                return bool((data or {}).get("SaveMediaListEntry"))
+                saved = bool((data or {}).get("SaveMediaListEntry"))
+                if saved:
+                    favorites.unpin(mid)
+                return saved
             favorites.unpin(mid)
             if status == "PLANNING" and not (entry.get("progress") or 0) and not (entry.get("score") or 0):
                 data = self._post("""
@@ -1433,7 +1493,10 @@ class AniListClient:
                         id status progress score(format: POINT_100)
                     }
                 }""", {"mediaId": mid, "score": float(job["value"])})
-            return bool((data or {}).get("SaveMediaListEntry"))
+            saved = bool((data or {}).get("SaveMediaListEntry"))
+            if saved:
+                favorites.forget_rating(mid)      # AniList holds the score now; later edits there must show
+            return saved
         if op == "reset":
             favorites.unpin(mid)
             favorites.forget_rating(mid)

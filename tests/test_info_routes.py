@@ -912,7 +912,7 @@ class TestUpnextUnaired:
     def test_play_of_unaired_episode_does_not_build_otaku_url(self, monkeypatch, captured):
         h = InfoHandler(1, {"info": "play", "mal_id": "59193", "episode": "1"})
         h.client = FakeClient(self._unaired_media())
-        monkeypatch.setattr(info_routes, "log_missing_plugin", lambda: None)
+        monkeypatch.setattr(info_routes, "log_missing_plugin", lambda *a, **kw: None)
         resolved = []
         monkeypatch.setattr(xbmcplugin, "setResolvedUrl", lambda handle, ok, li: resolved.append(ok), raising=False)
         monkeypatch.setattr(info_routes, "resolve_play_path",

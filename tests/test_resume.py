@@ -5,9 +5,18 @@ The babysitter drives an xbmc.Player/Monitor; the stub (tests/kodi_stubs/xbmc.py
 exposes a scriptable playback timeline via xbmc._set_playback so we can simulate a
 short play session ending at a chosen position.
 """
+import pytest
 import xbmc
 
 from resources.lib import resume, progress
+
+
+@pytest.fixture(autouse=True)
+def _no_playlist():
+    # Babysitter playlist-advance tests set a playlist; start every test without one.
+    xbmc._set_playlist([], -1)
+    yield
+    xbmc._set_playlist([], -1)
 
 
 class TestDecisionHelpers:
@@ -123,3 +132,77 @@ class TestBabysit:
         monkeypatch.setattr(resume, "_read_session", lambda: "a-newer-session")
         resume.babysit(101922, 5)
         assert resume.get(101922)["pos"] == 200.0  # untouched
+
+
+class TestFinalize:
+    def test_finished_marks_watched_and_clears_point(self):
+        resume.set_point(101922, 5, 200.0, 1400.0)
+        resume.finalize(101922, 5, 40748, 1390.0, 1400.0)
+        assert resume.get(101922) is None
+        assert progress.is_watched(101922, 5) is True
+
+    def test_partway_stores_resume_point(self):
+        resume.finalize(101922, 5, 40748, 742.0, 1400.0)
+        point = resume.get(101922)
+        assert point["ep"] == 5 and point["pos"] == 742.0
+        assert progress.is_watched(101922, 5) is False
+
+    def test_short_play_clears_point(self):
+        resume.set_point(101922, 5, 742.0, 1400.0)
+        resume.finalize(101922, 5, 40748, 10.0, 1400.0)
+        assert resume.get(101922) is None
+        assert progress.is_watched(101922, 5) is False
+
+    def test_no_anilist_id_is_noop(self):
+        resume.finalize(None, 5, 40748, 1390.0, 1400.0)
+        assert progress.is_watched(None, 5) is False
+
+
+class TestPlaylistAdvance:
+    def test_babysit_finalizes_episode_it_owns_when_playlist_advances(self):
+        # Episode 1 plays from slot 0; Kodi advances to slot 1 (episode 2) at the 3rd
+        # frame. The babysitter must record ep 1 at its last sample (200s) and stop, never
+        # sampling the auto-advanced episode under ep 1's key.
+        xbmc._set_playlist(["ep1", "ep2"], 0)
+        pb = xbmc._set_playback([
+            (100, 1400, 0),
+            (200, 1400, 0),
+            (5, 1400, 1),
+            (10, 1400, 1),
+        ])
+        resume.babysit(101922, 1, mal_id=40748)
+        point = resume.get(101922)
+        assert point["ep"] == 1 and point["pos"] == 200
+        # Returned at the advance: the episode-2 frames were never consumed.
+        assert len(pb["frames"]) == 2
+
+    def test_advanced_finished_episode_is_marked_watched(self):
+        xbmc._set_playlist(["ep1", "ep2"], 0)
+        xbmc._set_playback([(1300, 1400, 0), (1390, 1400, 1)])
+        resume.babysit(101922, 1, mal_id=40748)
+        assert progress.is_watched(101922, 1) is True
+        assert resume.get(101922) is None
+
+    def test_advance_is_handed_over_even_when_another_tracker_owns_session(self, monkeypatch):
+        # The auto-advanced episode's tracker writes its own session token as soon as it
+        # starts. The babysitter must still finalize its episode, not treat it as superseded.
+        xbmc._set_playlist(["ep1", "ep2"], 0)
+        xbmc._set_playback([(100, 1400, 0), (200, 1400, 0), (5, 1400, 1)])
+        real_read = resume._read_session
+
+        def handed_over():
+            # Ep 2's tracker takes the token only once Kodi is on slot 1.
+            if xbmc.PlayList(xbmc.PLAYLIST_VIDEO).getposition() == 1:
+                return "tracker-for-ep2"
+            return real_read()
+
+        monkeypatch.setattr(resume, "_read_session", handed_over)
+        resume.babysit(101922, 1, mal_id=40748)
+        assert resume.get(101922)["pos"] == 200
+
+    def test_no_playlist_position_means_no_advance(self):
+        # A play that didn't start from a playlist slot (-1) can never "advance".
+        xbmc._set_playlist([], -1)
+        xbmc._set_playback([(100, 1400), (200, 1400)])
+        resume.babysit(101922, 1)
+        assert resume.get(101922)["pos"] == 200

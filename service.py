@@ -7,12 +7,14 @@ path is a pure local lookup with no network, then idles, re-syncing hourly and e
 cleanly on Kodi shutdown. With no token it is a no-op (local-only users rely on local
 completion marks).
 """
+import threading
 import time
+from urllib.parse import urlsplit
 
 import xbmc
 
 from resources.lib.auth import has_anilist_token
-from resources.lib import favorites
+from resources.lib import favorites, progress, resume
 from resources.lib.api import AniListClient, clear_user_state_caches, take_refresh_jobs
 from resources.lib.window_state import bump_widget_reload
 
@@ -94,8 +96,196 @@ def process_one_favorite(client):
     return ok
 
 
+# Set when an auto-advance tracker finalized an episode; flushed by main() once focus is
+# off the Home rows (a Home-wide reload would otherwise yank the row the user is on).
+_ROWS_DIRTY = threading.Event()
+
+
+def mark_rows_dirty():
+    """Ask the service to refresh the Home rows at the next safe moment."""
+    _ROWS_DIRTY.set()
+
+
+def flush_rows_refresh():
+    """Reload the Home widgets if a tracker marked them dirty and focus is off the rows.
+
+    Unlike reload_allowed() there is no idle exception: a reload while focus sits on a
+    row would reset that row, so the request simply waits until focus leaves the rows.
+    Returns True when a reload was issued."""
+    if not _ROWS_DIRTY.is_set() or user_in_row():
+        return False
+    _ROWS_DIRTY.clear()
+    bump_widget_reload()
+    return True
+
+
+# Otaku's playlist items are plugin URLs `plugin://plugin.video.otaku/play/<mal>/<episode>`
+# (indexers.update_database -> control.xbmc_add_dir -> addon_url; also the Play route's own
+# `params['path']`, Main.py PLAY). Query strings are tolerated; anything else is not ours.
+_OTAKU_NETLOC = "plugin.video.otaku"
+
+
+def parse_otaku_play_url(url):
+    """(mal_id, episode) for an Otaku episode play URL, else None."""
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    if parts.scheme != "plugin" or parts.netloc != _OTAKU_NETLOC:
+        return None
+    segments = parts.path.split("/")[1:]  # path is "/play/<mal>/<episode>"
+    if len(segments) != 3 or segments[0] != "play":
+        return None
+    mal, episode = segments[1], segments[2]
+    if not (mal.isdigit() and episode.isdigit()):
+        return None
+    mal_id, episode_no = int(mal), int(episode)
+    if mal_id < 1 or episode_no < 1:
+        return None
+    return mal_id, episode_no
+
+
+def _anilist_for_mal(mal_id):
+    """AniList id for a MAL id: local progress store first (no network), then one lean
+    AniList lookup. Only ever called from a tracker thread, never the Player callback."""
+    try:
+        for aid, doc in progress._load().items():
+            if doc.get("mal_id") is not None and int(doc["mal_id"]) == int(mal_id):
+                return int(aid)
+    except Exception:
+        pass
+    try:
+        media = AniListClient().get_media_lean(mal_id=int(mal_id))
+        if media and media.get("id"):
+            return int(media["id"])
+    except Exception as exc:
+        xbmc.log("[8nime] auto-advance id lookup failed mal=%s: %s" % (mal_id, exc), xbmc.LOGWARNING)
+    return None
+
+
+def _item_path(item):
+    for name in ("getfilename", "getPath"):
+        try:
+            value = getattr(item, name)()
+        except Exception:
+            continue
+        if value:
+            return value
+    return ""
+
+
+def _playing_matches(parsed):
+    """True unless Kodi's OWN view of what is playing contradicts the playlist item (a stale
+    playlist from an earlier session while something else plays). Cheap infolabel reads only."""
+    try:
+        path = xbmc.getInfoLabel("Player.Filenameandpath") or ""
+        if path.startswith("plugin://"):
+            return parse_otaku_play_url(path) == parsed
+        episode = (xbmc.getInfoLabel("VideoPlayer.Episode") or "").strip()
+        if episode.isdigit() and int(episode) != int(parsed[1]):
+            return False
+    except Exception:
+        pass
+    return True
+
+
+class AutoPlayTracker(xbmc.Player):
+    """Tracks episodes Kodi auto-advances to from Otaku's playlist.
+
+    The per-play babysitter (resume.babysit) owns the episode the user clicked, which is
+    playlist slot 0. Every later Otaku slot starts here: onAVStarted spawns a tracker
+    thread (no I/O on the callback thread) that samples and finalizes that episode. The
+    thread ends when its item stops or Kodi advances, and the next item's start hands
+    the session token over.
+    """
+
+    def __init__(self):
+        xbmc.Player.__init__(self)
+        self._lock = threading.Lock()
+        self._wakers = set()
+
+    def onAVStarted(self):
+        try:
+            playlist = xbmc.PlayList(xbmc.PLAYLIST_VIDEO)
+            pos = int(playlist.getposition())
+            if pos < 1:
+                return  # slot 0 is the babysitter's episode (or not a playlist play)
+            parsed = parse_otaku_play_url(_item_path(playlist[pos]))
+        except Exception:
+            return
+        if parsed is None or not _playing_matches(parsed):
+            return
+        # A newly started item makes the previous episode's tracker check its position now.
+        self._wake_all()
+        self._start_tracking(parsed[0], parsed[1], pos)
+
+    def onPlayBackStopped(self):
+        self._wake_all()
+
+    def onPlayBackEnded(self):
+        self._wake_all()
+
+    def _wake_all(self):
+        with self._lock:
+            wakers = list(self._wakers)
+        for waker in wakers:
+            waker.set()
+
+    def _start_tracking(self, mal_id, episode, start_pos):
+        waker = threading.Event()
+        with self._lock:
+            self._wakers.add(waker)
+
+        def run():
+            try:
+                _track_episode(mal_id, episode, start_pos, waker)
+            finally:
+                with self._lock:
+                    self._wakers.discard(waker)
+
+        threading.Thread(target=run, name="8nime-autoplay", daemon=True).start()
+
+
+def _track_episode(mal_id, episode, start_pos, waker):
+    """Sample one auto-advanced episode until it ends, then finalize it. Blocking; runs in
+    its own thread. Returns the finalized (anilist_id, reason) or None when nothing was
+    recorded (unknown show, or superseded by a newer play)."""
+    anilist_id = _anilist_for_mal(mal_id)
+    if not anilist_id:
+        return None
+    token = "%s:%s:%f" % (anilist_id, episode, time.time())
+    resume._write_session(token)
+    monitor = xbmc.Monitor()
+
+    def wait():
+        # Sleep one poll, but wake early when a Player callback signals a change. The
+        # waitForAbort(0) reads Kodi's abort flag without blocking.
+        waker.wait(resume.POLL_SECS)
+        waker.clear()
+        return monitor.waitForAbort(0)
+
+    last_pos, last_dur, reason = resume.sample_until_end(
+        xbmc.Player(),
+        start_pos,
+        is_superseded=lambda: resume._read_session() != token,
+        wait=wait,
+    )
+    if reason == "superseded":
+        return None
+    if reason == "ended" and resume._read_session() != token:
+        return None
+    if not last_pos and not last_dur:
+        return None  # never sampled (lookup was slow and Kodi moved on): nothing to record
+    resume.finalize(anilist_id, episode, mal_id, last_pos, last_dur)
+    mark_rows_dirty()
+    return anilist_id, reason
+
+
 def main():
     monitor = xbmc.Monitor()
+    tracker = AutoPlayTracker()  # kept alive for the service's lifetime (Player callbacks)
     sync_now()  # once, as soon as Kodi opens
     client = None
     dirty = False
@@ -104,6 +294,7 @@ def main():
     while not monitor.abortRequested():
         if monitor.waitForAbort(_REFRESH_BUSY_TICK if busy else _REFRESH_TICK):
             break
+        flush_rows_refresh()
         if time.time() >= next_sync:
             sync_now()
             next_sync = time.time() + _RESYNC_INTERVAL

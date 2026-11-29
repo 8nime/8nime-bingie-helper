@@ -184,14 +184,86 @@ def _mark_finished(anilist_id, episode, mal_id):
         pass
 
 
+def finalize(anilist_id, episode, mal_id, last_pos, last_dur):
+    """Persist the outcome of one finished playback of `episode`.
+
+    ~finished -> mark watched (local + AniList) and clear the resume point; partway ->
+    store the resume position; otherwise (barely started) clear it. Shared by the
+    per-play babysitter and the auto-advance tracker in service.py.
+    """
+    if not anilist_id:
+        return
+    if is_finished(last_pos, last_dur):
+        _mark_finished(anilist_id, episode, mal_id)  # completion-based watched mark
+        clear(anilist_id)
+    elif should_resume(last_pos, last_dur):
+        set_point(anilist_id, episode, last_pos, last_dur)
+    else:
+        clear(anilist_id)
+
+
+def playlist_position():
+    """Current Kodi video-playlist index, or -1 when unknown / no playlist."""
+    try:
+        return int(xbmc.PlayList(xbmc.PLAYLIST_VIDEO).getposition())
+    except Exception:
+        return -1
+
+
+def playlist_advanced(start_pos):
+    """True when Kodi moved on to another playlist item since `start_pos` was read.
+
+    Only meaningful when the play started from a real playlist slot (start_pos >= 0);
+    a -1 start means the play wasn't from the playlist, so it can never "advance".
+    """
+    if start_pos is None or start_pos < 0:
+        return False
+    cur = playlist_position()
+    return cur >= 0 and cur != start_pos
+
+
+def sample_until_end(player, start_pos, is_superseded, wait):
+    """Sample the playback position until playback ends, advances or is superseded.
+
+    Returns (last_pos, last_dur, reason) where reason is:
+      "ended"      -- playback stopped (or Kodi is shutting down),
+      "advanced"   -- Kodi moved to another playlist item; the samples belong to the
+                      episode that just ended, never to the new one,
+      "superseded" -- a newer play owns the session token.
+    `wait()` sleeps one poll interval and returns True to stop (abort). The playlist
+    check runs before the session check on purpose: when the auto-advanced item starts,
+    its tracker takes over the session token, and we must still finalize our episode.
+    The position is re-checked after each sample so a sample taken across the switch
+    is discarded rather than recorded against the old episode.
+    """
+    last_pos, last_dur = 0.0, 0.0
+    while player.isPlaying():
+        if playlist_advanced(start_pos):
+            return last_pos, last_dur, "advanced"
+        if is_superseded():
+            return last_pos, last_dur, "superseded"
+        try:
+            sample_pos = float(player.getTime())
+            sample_dur = float(player.getTotalTime())
+        except Exception:
+            sample_pos = sample_dur = None
+        if playlist_advanced(start_pos):
+            return last_pos, last_dur, "advanced"
+        if sample_pos is not None:
+            last_pos, last_dur = sample_pos, sample_dur
+        if wait():
+            break
+    return last_pos, last_dur, "ended"
+
+
 def babysit(anilist_id, episode, mal_id=None):
     """One-shot, per-play position + completion tracker (NOT a permanent service).
 
     Launched via RunScript when an episode starts. Seeks to a saved position (same
-    episode) once playback begins, samples the position while it plays, then on stop:
-    if ~finished, marks the episode watched (local + AniList) and clears the resume
-    point; if partway, stores the resume position; otherwise clears it. Holds a
-    Player only for this one playback session and then exits.
+    episode) once playback begins, samples the position while it plays, then on stop
+    finalize()s the outcome. If Kodi auto-advances the playlist to the next episode,
+    the episode that just ended is finalized and the babysitter returns: the service
+    tracker owns the following episodes.
     """
     if not anilist_id:
         return
@@ -241,26 +313,18 @@ def babysit(anilist_id, episode, mal_id=None):
             except Exception:
                 pass
 
-    last_pos, last_dur = 0.0, 0.0
-    while player.isPlaying():
-        if _read_session() != token:
-            return  # a newer play took over -> leave its position alone
-        try:
-            last_pos = float(player.getTime())
-            last_dur = float(player.getTotalTime())
-        except Exception:
-            pass
-        if monitor.waitForAbort(POLL_SECS):
-            break
+    start_pos = playlist_position()
+    last_pos, last_dur, reason = sample_until_end(
+        player,
+        start_pos,
+        is_superseded=lambda: _read_session() != token,
+        wait=lambda: monitor.waitForAbort(POLL_SECS),
+    )
 
-    if _read_session() != token:
+    if reason == "superseded":
+        return  # a newer play took over -> leave its position alone
+    if reason == "ended" and _read_session() != token:
         return  # superseded between the last sample and stop -> don't clobber
 
-    # Playback ended -> persist the outcome.
-    if is_finished(last_pos, last_dur):
-        _mark_finished(anilist_id, episode, mal_id)  # completion-based watched mark
-        clear(anilist_id)
-    elif should_resume(last_pos, last_dur):
-        set_point(anilist_id, episode, last_pos, last_dur)
-    else:
-        clear(anilist_id)
+    # Playback ended, or Kodi advanced to the next episode: persist this episode.
+    finalize(anilist_id, episode, mal_id, last_pos, last_dur)

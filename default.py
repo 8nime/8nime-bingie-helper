@@ -6,7 +6,7 @@ import xbmc
 import xbmcaddon
 import xbmcgui
 
-from resources.lib import art_overrides, hidden, identity, perf
+from resources.lib import art_overrides, hidden, identity, perf, playback
 from resources.lib.api import (
     AniListClient,
     clear_all_caches,
@@ -223,6 +223,53 @@ def refresh_details(args):
         _busy_close()
 
 
+def _alt_play_episode(mal_id, media):
+    """Episode the More-Info Play button would start for this cour: the info route's own
+    resume-aware pick (InfoHandler._resume_episode, pure local lookup, no network).
+    Only this cour is considered; franchise-split titles can differ from the Play row."""
+    from resources.lib.info_routes import InfoHandler
+    episode, _done, _prog = InfoHandler(-1, {})._resume_episode(int(mal_id), media)
+    return max(1, int(episode or 1))
+
+
+def play_alt(args):
+    """More-Info 'Try another source': play this title once through a source the user picks.
+    The configured provider is not changed; the choice only applies to this play."""
+    client = AniListClient()
+    mal_id = identity.resolve_mal_id(args, client)
+    if not mal_id:
+        return
+    media = client.get_media_lean(mal_id=int(mal_id))
+    if not media:
+        return
+    is_movie = ((args.get("tmdb_type") or "").lower() == "movie"
+                or (media.get("format") or "").upper() in ("MOVIE", "ONE_SHOT"))
+    episode = None if is_movie else _alt_play_episode(mal_id, media)
+    if playback.episode_unaired(media, episode):
+        xbmcgui.Dialog().notification(
+            "8nime", "This episode has not aired yet.", xbmcgui.NOTIFICATION_INFO, 4000)
+        return
+    providers = playback.available_providers()
+    if not providers:
+        xbmcgui.Dialog().notification(
+            "8nime", "No playback source is installed.", xbmcgui.NOTIFICATION_WARNING, 4000)
+        return
+    if len(providers) == 1:
+        xbmcgui.Dialog().notification(
+            "8nime", "Only %s is installed, so there is no other source to try." % providers[0][1],
+            xbmcgui.NOTIFICATION_INFO, 4000)
+        return
+    current = playback.get_playback_key()
+    options = [label + (" (current)" if key == current else "") for key, label in providers]
+    idx = xbmcgui.Dialog().select(ADDON.getAddonInfo("name"), options)
+    if idx is None or idx < 0:
+        return
+    key = providers[idx][0]
+    url = playback.helper_play_url(mal_id, episode=episode, is_movie=is_movie, provider=key)
+    # Quoted: the URL carries commas-free params, but executebuiltin splits on commas.
+    xbmc.executebuiltin('PlayMedia("%s")' % url)
+
+
 def hide_continue(args):
     """Continue Watching 'Remove': hide the title until the user watches past its current progress."""
     client = AniListClient()
@@ -355,6 +402,9 @@ def main():
         return
     if args.get("action") == "hide_continue":
         hide_continue(args)
+        return
+    if args.get("action") == "play_alt":
+        play_alt(args)
         return
     if args.get("action") == "catfilter":
         category_filter(args)

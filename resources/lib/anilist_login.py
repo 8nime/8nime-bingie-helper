@@ -1,16 +1,19 @@
 # -*- coding: utf-8 -*-
-"""Helper-native AniList login: a QR + token-paste dialog (TV-friendly).
+"""Helper-native AniList login: a QR + token dialog (TV-friendly).
 
-The user scans the QR (or opens the URL) on a phone, authorises AniList through
-the armkai OAuth proxy, copies the displayed token, and pastes it into the
-dialog. The token is validated against AniList's Viewer{} and stored by auth.py,
-which also mirrors it into Otaku when that addon is installed."""
+The dialog runs a short-lived pairing server on the device. The user scans the
+QR with a phone, authorises AniList through the armkai OAuth proxy, and pastes
+the token into the phone page; the server hands it to this dialog, which then
+completes the login. The token can also be pasted into the TV field as a
+fallback. Either way the token is validated against AniList's Viewer{} and
+stored by auth.py, which also mirrors it into Otaku when that addon is installed."""
 import os
+import threading
 
 import xbmcaddon
 import xbmcgui
 
-from resources.lib import api, auth
+from resources.lib import api, auth, pairing
 
 ADDON = xbmcaddon.Addon()
 ADDON_NAME = ADDON.getAddonInfo("name")
@@ -30,14 +33,87 @@ class AniListLoginDialog(xbmcgui.WindowXMLDialog):
         super().__init__(*args, **kwargs)
         self.token = ""
         self.proceed = False
+        self._lock = threading.Lock()
+        self._pairing = None
+        self._pair_thread = None
+        self._pair_stop = None
+        self._qr_file = None
 
     def onInit(self):
         self.setProperty("qr_code", _QR_IMAGE)
         self.setProperty("armkai_url", ARMKAI_URL)
+        self._start_pairing()
         try:
             self.setFocusId(_TOKEN_EDIT)
         except Exception:
             pass
+
+    def doModal(self):
+        # Every exit path (Save, Cancel, back, phone completion, exception) ends
+        # here, so the pairing port is always released.
+        try:
+            super().doModal()
+        finally:
+            self._stop_pairing()
+
+    def _start_pairing(self):
+        """Start the phone pairing server. Any failure leaves the dialog as it was."""
+        if self._pairing is not None:
+            return
+        try:
+            server = pairing.PairingServer(auth_url=ARMKAI_URL).start()
+        except Exception:
+            return
+        url = server.url
+        if not url:
+            server.stop()
+            return
+        self._pairing = server
+        self.setProperty("pair_url", url)
+        png = pairing.make_qr_png(url)
+        if png:
+            self._qr_file = png
+            self.setProperty("qr_code", png)
+        self._pair_stop = threading.Event()
+        self._pair_thread = threading.Thread(
+            target=self._watch_pairing, args=(server, self._pair_stop),
+            name="8nime-anilist-pairing", daemon=True,
+        )
+        self._pair_thread.start()
+
+    def _watch_pairing(self, server, stop_event):
+        while not stop_event.is_set():
+            token = server.wait_for_token(timeout=0.5)
+            if token:
+                self._complete_from_pairing(token)
+                return
+            if server.stopped:
+                if not stop_event.is_set():
+                    self.setProperty("pair_url", "Code expired. Close and reopen to try again.")
+                return
+
+    def _complete_from_pairing(self, token):
+        # Same outcome as the Save button, reached from a background thread.
+        # Window.close() is safe to call from here; doModal returns afterwards.
+        with self._lock:
+            if self.proceed:
+                return
+            self.token = token
+            self.proceed = True
+        self.close()
+
+    def _stop_pairing(self):
+        if self._pair_stop is not None:
+            self._pair_stop.set()
+        server, self._pairing = self._pairing, None
+        if server is not None:
+            server.stop()
+        qr_file, self._qr_file = self._qr_file, None
+        if qr_file:
+            try:
+                os.remove(qr_file)
+            except OSError:
+                pass
 
     def _field_text(self):
         try:
@@ -83,6 +159,13 @@ def prompt_login():
         )
         return False
     auth.set_anilist_token(token, viewer.get("name", ""))
+    # Favourites / ratings made while logged out are queued for the account (background queue,
+    # no network here). Must run before the sync so the sync reads the account it will extend.
+    try:
+        from resources.lib.api import AniListClient
+        AniListClient().migrate_local_to_account()
+    except Exception:
+        pass
     # Populate the local O(1) progress store immediately so resume works without
     # waiting for the next boot's service sync.
     try:

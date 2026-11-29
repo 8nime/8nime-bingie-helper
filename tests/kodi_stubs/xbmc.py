@@ -47,6 +47,47 @@ def _set_playback(frames, seek=None):
     return _playback
 
 
+# --- PlayList: scriptable video playlist (auto-advance tests) ---
+# A playback frame may carry a third element, the playlist index it is playing:
+# (pos, dur, playlist_pos). Frames without one fall back to _playlist["pos"].
+PLAYLIST_MUSIC = 0
+PLAYLIST_VIDEO = 1
+_playlist = {"pos": -1, "items": []}
+
+
+def _set_playlist(items, pos=0):
+    _playlist["items"] = list(items)
+    _playlist["pos"] = pos
+    return _playlist
+
+
+class PlayListItem:
+    def __init__(self, path):
+        self._path = path
+
+    def getfilename(self):
+        return self._path
+
+    def getPath(self):
+        return self._path
+
+
+class PlayList:
+    def __init__(self, playlist_type=PLAYLIST_VIDEO):
+        self.type = playlist_type
+
+    def getposition(self):
+        if _playback and _playback["frames"] and len(_playback["frames"][0]) > 2:
+            return _playback["frames"][0][2]
+        return _playlist["pos"]
+
+    def size(self):
+        return len(_playlist["items"])
+
+    def __getitem__(self, index):
+        return PlayListItem(_playlist["items"][index])
+
+
 class Monitor:
     def waitForAbort(self, timeout=0):
         if _playback and _playback["frames"]:

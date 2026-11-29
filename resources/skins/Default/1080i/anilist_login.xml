@@ -23,12 +23,12 @@
             <label>Log in with AniList</label>
         </control>
 
-        <!-- QR code (centered) -->
+        <!-- QR code (centered): pairing URL when the phone server is up, static image otherwise -->
         <control type="image">
-            <left>710</left>
-            <top>160</top>
-            <width>500</width>
-            <height>500</height>
+            <left>730</left>
+            <top>140</top>
+            <width>460</width>
+            <height>460</height>
             <aspectratio>keep</aspectratio>
             <texture>$INFO[Window().Property(qr_code)]</texture>
         </control>
@@ -36,29 +36,52 @@
         <!-- Instructions -->
         <control type="label">
             <left>360</left>
-            <top>686</top>
+            <top>616</top>
             <width>1200</width>
             <height>44</height>
             <font>Reg26</font>
             <align>center</align>
             <textcolor>FFFFFFFF</textcolor>
-            <label>Scan the QR with your phone, sign in to AniList, copy your token, then paste it below.</label>
+            <label>Scan with your phone to log in</label>
+        </control>
+        <!-- Plain URL, large, so it can be typed if scanning fails -->
+        <control type="label">
+            <left>260</left>
+            <top>668</top>
+            <width>1400</width>
+            <height>56</height>
+            <font>Bold28</font>
+            <align>center</align>
+            <textcolor>FFFFFFFF</textcolor>
+            <label>$INFO[Window().Property(pair_url)]</label>
+        </control>
+        <!-- Shown instead when pairing is unavailable: the AniList helper page address -->
+        <control type="label">
+            <left>360</left>
+            <top>668</top>
+            <width>1200</width>
+            <height>44</height>
+            <font>Reg22</font>
+            <align>center</align>
+            <textcolor>AAFFFFFF</textcolor>
+            <label>$INFO[Window().Property(armkai_url)]</label>
+            <visible>String.IsEmpty(Window.Property(pair_url))</visible>
         </control>
         <control type="label">
             <left>360</left>
-            <top>732</top>
+            <top>738</top>
             <width>1200</width>
             <height>40</height>
             <font>Reg22</font>
             <align>center</align>
             <textcolor>AAFFFFFF</textcolor>
-            <label>$INFO[Window().Property(armkai_url)]</label>
+            <label>or paste a token below</label>
         </control>
 
         <!-- Token field -->
         <control type="edit" id="1001">
             <left>560</left>
-            <top>800</top>
+            <top>796</top>
             <width>800</width>
             <height>72</height>
             <texturefocus colordiffuse="66FFFFFF" border="2">white.png</texturefocus>
@@ -74,7 +97,7 @@
         <!-- Buttons -->
         <control type="grouplist" id="2000">
             <left>660</left>
-            <top>900</top>
+            <top>896</top>
             <width>600</width>
             <height>76</height>
             <orientation>horizontal</orientation>

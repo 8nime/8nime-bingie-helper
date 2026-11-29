@@ -1006,9 +1006,13 @@ class InfoHandler:
 
     def play(self):
         """Resolve playback through the configured plugin at click time."""
-        log_missing_plugin()
+        # Optional one-shot source override (the "Try another source" picker); absent
+        # -> the add-on setting. `key` is the provider this play actually uses.
+        provider = self.params.get("provider") or None
+        key = get_playback_key(provider)
+        log_missing_plugin(provider)
         mal_id = self._mal_id()
-        debuglog.dbg("play START mal=%s episode=%s" % (mal_id, self.params.get("episode")))
+        debuglog.dbg("play START mal=%s episode=%s provider=%s" % (mal_id, self.params.get("episode"), key))
         media = self._media() if mal_id else None
         episode = self.params.get("episode")
         title = self.params.get("title") or (_title(media) if media else "")
@@ -1036,6 +1040,7 @@ class InfoHandler:
             episode=episode,
             title=title,
             is_movie=is_movie,
+            provider=provider,
         )
         if not path:
             # Don't fail silently — tell the user why nothing played (no configured
@@ -1051,7 +1056,7 @@ class InfoHandler:
         # (WatchNixtoons2 / Fanime) instead return a results DIRECTORY, which
         # setResolvedUrl can't play ("nothing happens") — open it so the user
         # picks a source.
-        if get_playback_key() in OTAKU_FAMILY:
+        if key in OTAKU_FAMILY:
             xbmcplugin.setResolvedUrl(self.handle, True, xbmcgui.ListItem(path=path))
             self._record_watched(mal_id, media, episode, is_movie)
             return True
@@ -1063,7 +1068,7 @@ class InfoHandler:
         # (most reliable), then AniList romaji/english. The SELECTED provider must
         # play every media type, so movies + specials route here too, not just
         # episodes (specials carry an episode number and use the episode path).
-        if get_playback_key() == PLAYBACK_WATCHNIXTOONS2 and (episode or is_movie):
+        if key == PLAYBACK_WATCHNIXTOONS2 and (episode or is_movie):
             li = self._wnt2_play_item(mal_id, media, title, episode, is_movie)
             if li is not None:
                 xbmcplugin.setResolvedUrl(self.handle, True, li)
@@ -1077,7 +1082,7 @@ class InfoHandler:
         # the selected episode). We set the final stream item, so OSD info sticks
         # (no second plugin hop). Handles movies too (a movie is a 1-episode
         # series on animixplay).
-        if get_playback_key() == PLAYBACK_FANIME_F and (episode or is_movie):
+        if key == PLAYBACK_FANIME_F and (episode or is_movie):
             li = self._fanimef_play_item(mal_id, media, title, episode, is_movie)
             if li is not None:
                 xbmcplugin.setResolvedUrl(self.handle, True, li)
@@ -1092,7 +1097,7 @@ class InfoHandler:
         # Otaku resolves in-process and surfaces its own playback errors.
         xbmcplugin.setResolvedUrl(self.handle, False, xbmcgui.ListItem())
         backend = {"watchnixtoons2": "WatchNixtoons2", "fanime_f": "Fanime"}.get(
-            get_playback_key(), "the configured source")
+            key, "the configured source")
         xbmcgui.Dialog().notification(
             "8nime", "Searching {0}…".format(backend), xbmcgui.NOTIFICATION_INFO, 3000)
         # Quote the path: it's a plugin:// URL with &-joined params incl. an arbitrary

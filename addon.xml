@@ -6,6 +6,8 @@
   <requires>
     <import addon="xbmc.python" version="3.0.0"/>
     <import addon="script.module.requests" version="1.0.0"/>
+    <!-- Optional: draws the phone-pairing QR on the AniList login screen. Without it the static QR is shown. -->
+    <import addon="script.module.pyqrcode" version="1.2.1+matrix.4" optional="true"/>
   </requires>
   <extension point="xbmc.python.pluginsource" library="plugin.py">
     <provides>video</provides>

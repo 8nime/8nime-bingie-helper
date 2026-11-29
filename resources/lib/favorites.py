@@ -150,6 +150,39 @@ def reset(anilist_id, mal_id, queue=True):
     _save(data)
 
 
+_MIGRATE_SCORES = {"like": 85.0, "dislike": 25.0}  # same scores the like / dislike buttons send
+
+
+def enqueue_migration():
+    """Queue the no-account favourites and ratings for AniList (called right after login).
+
+    Only ENQUEUES: pinned / ratings are left untouched, process_job decides what AniList gets.
+    Idempotent: a title that already has a pending job of that kind is skipped (its retry
+    backoff is kept). Returns the number of jobs queued."""
+    data = _load()
+    pending_keys = {(int(j["id"]), j["op"]) for j in data["queue"]}
+    queued = 0
+    for key, mal_id in list(data["pinned"].items()):
+        mid = int(key)
+        if (mid, "fav") in pending_keys:
+            continue
+        _enqueue(data, mid, mal_id, "fav", True)
+        pending_keys.add((mid, "fav"))
+        queued += 1
+    for key, label in list(data["ratings"].items()):
+        score = _MIGRATE_SCORES.get(label)
+        mid = int(key)
+        if score is None or (mid, "score") in pending_keys:
+            continue
+        mal_id = (data["items"].get(key) or {}).get("mal_id")
+        _enqueue(data, mid, mal_id, "score", score)
+        pending_keys.add((mid, "score"))
+        queued += 1
+    if queued:
+        _save(data)
+    return queued
+
+
 def next_due(now=None):
     """The first queued job whose retry time has come (oldest first), or None."""
     now = time.time() if now is None else now

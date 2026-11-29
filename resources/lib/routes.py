@@ -6,7 +6,7 @@ import xbmcaddon
 import xbmcgui
 import xbmcplugin
 
-from resources.lib import perf, store
+from resources.lib import perf, row_grouping, store
 from resources.lib.api import (
     AniListClient,
     current_season_year,
@@ -119,6 +119,9 @@ _ROW_PRIORITY = {
     ],
 }
 _ROWS_FILE = "rows.json"
+# rows.json holds {row name: [anilist ids]} plus this entry: {row name: [franchise keys]}.
+# Old files without it still load (their rows simply carry no franchise keys).
+_FRANCHISE_KEYS_ENTRY = "_franchise_keys"
 
 INFO_ROUTES = {
     "details": "details",
@@ -144,6 +147,17 @@ INFO_ROUTES = {
     "crew_in_tvshows": "crew_in_tvshows",
     "crew_in_both": "crew_in_both",
 }
+
+
+class _RowExclusion(object):
+    """What a ranked Home row must not repeat: AniList ids and franchise keys.
+
+    `group` is True when the row also collapses one tile per franchise (TV rows only)."""
+
+    def __init__(self, ids=None, keys=None, group=False):
+        self.ids = set(ids or ())
+        self.keys = set(keys or ())
+        self.group = group
 
 
 class RouteHandler:
@@ -298,15 +312,23 @@ class RouteHandler:
 
     def _fetch_media(self, variables, trending, view_size, view_page, exclude=None):
         """One displayed page of AniList media, `view_size` long. A page larger than AniList's cap
-        is assembled from consecutive pages. `exclude` (AniList ids) are dropped; the fetch is
-        over-sized by their count so the row still fills (single-fetch views only)."""
+        is assembled from consecutive pages. `exclude` (a _RowExclusion) drops the ids it lists
+        and, when `exclude.group`, collapses the row to one tile per franchise. The fetch is
+        over-sized so the row still fills (single-fetch views only)."""
         fetches = max(1, -(-view_size // _ANILIST_PER_PAGE))  # ceil(view_size / 50)
+        grouped = exclude is not None and exclude.group
         base = dict(variables)
         base.setdefault("isAdult", False)
         # One fetch only needs view_size items: ask AniList for exactly that (the page index
-        # stays consistent because view_size is fixed for a given view).
+        # stays consistent because view_size is fixed for a given view). A grouped row asks for
+        # a full AniList page instead: franchise collapsing can drop several of the entries.
         if fetches == 1:
-            base["perpage"] = min(_ANILIST_PER_PAGE, view_size + (len(exclude) if exclude else 0))
+            if grouped:
+                base["perpage"] = _ANILIST_PER_PAGE
+            else:
+                base["perpage"] = min(
+                    _ANILIST_PER_PAGE, view_size + (len(exclude.ids) if exclude else 0)
+                )
         else:
             base["perpage"] = _ANILIST_PER_PAGE
         media, has_next = [], False
@@ -317,8 +339,11 @@ class RouteHandler:
             media.extend(page_media)
             if not has_next:
                 break
-        if exclude:
-            media = [m for m in media if int(m.get("id") or 0) not in exclude]
+        if exclude is not None:
+            media = [m for m in media if int(m.get("id") or 0) not in exclude.ids]
+            if grouped:
+                with perf.phase("group"):      # one tile per franchise, first (best-ranked) wins
+                    media, _ = row_grouping.group(media, exclude.keys, view_size)
             media = media[:view_size]
         return media, has_next
 
@@ -359,11 +384,12 @@ class RouteHandler:
         return variables, False
 
     def _row_exclusions(self, variables, trending):
-        """AniList ids this widget row must not repeat: Continue Watching + My List, then what
-        every higher-priority row displays. Those rows are recomputed from the same cached
-        queries the rows themselves use (same variables + over-fetch => same cache keys), so
-        this costs cache reads, not requests, and is identical whatever order Kodi loads the
-        rows in. None = no de-duplication (opt-out, paged, or not a ranked row)."""
+        """AniList ids and franchise keys this widget row must not repeat: Continue Watching +
+        My List, then what every higher-priority row displays (as shown, i.e. after its own
+        franchise grouping). Those rows are recomputed from the same cached queries the rows
+        themselves use (same variables + over-fetch => same cache keys), so this costs cache
+        reads, not requests, and is identical whatever order Kodi loads the rows in. None =
+        no de-duplication (opt-out, paged, or not a ranked row)."""
         if self.params.get("dedup", "").lower() == "false" or self._page() != 1:
             return None
         key = self._row_key()
@@ -372,26 +398,47 @@ class RouteHandler:
         if key not in ranked:
             return None
         limit = self._limit()
-        exclude = self._registry_ids()
+        ids, keys = self._registry()
+        excl = _RowExclusion(ids, keys, group=(group == "tv"))
         for higher in ranked[: ranked.index(key)]:
             v, t = self._row_query(higher, group)
             with perf.phase("dedup"):
-                media, _ = self._fetch_media(v, t, limit, 1, exclude or None)
-            exclude |= {int(m.get("id") or 0) for m in media}
-        return exclude or None
+                media, _ = self._fetch_media(v, t, limit, 1, excl)
+                excl.ids |= {int(m.get("id") or 0) for m in media}
+                if excl.group:
+                    excl.keys |= row_grouping.keys_for(media)
+        return excl
 
     @staticmethod
-    def _registry_ids():
+    def _registry():
+        """(anilist ids, franchise keys) published by the user-state rows. Tolerates the old
+        rows.json layout (ids only): a missing or non-dict franchise entry means no keys."""
         data = store.read_json(store.store_path(_ROWS_FILE), {}) or {}
-        return {int(i) for ids in data.values() for i in ids}
+        ids, keys = set(), set()
+        for name, value in data.items():
+            if name == _FRANCHISE_KEYS_ENTRY or not isinstance(value, list):
+                continue
+            ids.update(int(i) for i in value)
+        franchise = data.get(_FRANCHISE_KEYS_ENTRY)
+        if isinstance(franchise, dict):
+            for value in franchise.values():
+                if isinstance(value, list):
+                    keys.update(str(k) for k in value)
+        return ids, keys
 
     @staticmethod
     def _publish_row(name, media):
-        """Remember which titles a user-state row (nextup / mylist) shows, for the ranked rows."""
+        """Remember which titles (ids and franchise keys) a user-state row (nextup / mylist)
+        shows, for the ranked rows."""
         try:
             path = store.store_path(_ROWS_FILE)
             data = store.read_json(path, {}) or {}
             data[name] = [int(m.get("id") or 0) for m in media]
+            franchise = data.get(_FRANCHISE_KEYS_ENTRY)
+            if not isinstance(franchise, dict):
+                franchise = {}
+            franchise[name] = sorted(row_grouping.keys_for(media))
+            data[_FRANCHISE_KEYS_ENTRY] = franchise
             store.atomic_write_json(path, data)
         except Exception:
             pass
