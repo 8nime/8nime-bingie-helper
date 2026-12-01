@@ -3,6 +3,8 @@
 Continue Watching, My List, Airing, Last Season, Trending, Popular, Top Rated, Upcoming."""
 from unittest.mock import patch
 
+import pytest
+
 from resources.lib.routes import RouteHandler
 
 # Each row's AniList result (by sort/season identity); ids overlap on purpose.
@@ -74,7 +76,8 @@ import json  # noqa: E402
 import os  # noqa: E402
 
 from resources.lib import perf, row_grouping  # noqa: E402
-from tests.test_row_grouping import fake_season_map  # noqa: E402
+from tests.test_row_grouping import counting_season_map, fake_season_map  # noqa: E402
+from resources.lib import season_map, store  # noqa: E402
 
 
 def _grouped_handler(params, pools):
@@ -172,3 +175,32 @@ def test_no_index_means_no_grouping(tmp_path):
         shown = _gshown(_grouped_handler({"info": "trakt_userlist", "list_slug": "imdb-top-rated-tv-shows"}, pools),
                         "trakt_userlist")
     assert shown == [1, 2, 10, 3]
+
+
+@pytest.fixture(autouse=True)
+def _fresh_process():
+    """Each test starts without the in-memory franchise-key cache (a new 'plugin process')."""
+    row_grouping._reset_for_process()
+    yield
+    row_grouping._reset_for_process()
+
+
+def test_warm_key_cache_ranked_row_makes_no_season_map_calls(tmp_path, monkeypatch):
+    # The Trending row de-duplicates against Airing and Last Season, so its exclusion walk
+    # keys every higher-row title. After one call the franchise-key file holds them all, and
+    # the next (fresh-process) call must not touch the season map at all.
+    idx = tmp_path / "season_map_idx"
+    idx.mkdir()
+    (idx / "ready.json").write_text('{"format": 3}')
+    monkeypatch.setattr(season_map, "_idx_dir", lambda: str(idx))
+    monkeypatch.setattr(season_map, "_cache_path", lambda: str(tmp_path / "season_map.json"))
+    pools = dict(POOLS, airing=[1, 4, 5, 6], last=[3, 7, 8, 9], trending=[2, 7, 10, 8])
+    with counting_season_map() as calls, \
+         patch("resources.lib.store.profile_dir", return_value=str(tmp_path / "profile")):
+        cold = _gshown(_grouped_handler({"info": "trakt_trending"}, pools), "trakt_trending")
+        assert calls["n"] > 0
+        row_grouping._reset_for_process()
+        calls["n"] = 0
+        warm = _gshown(_grouped_handler({"info": "trakt_trending"}, pools), "trakt_trending")
+        assert calls["n"] == 0
+    assert cold == warm == [10]

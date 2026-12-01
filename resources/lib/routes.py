@@ -400,13 +400,15 @@ class RouteHandler:
         limit = self._limit()
         ids, keys = self._registry()
         excl = _RowExclusion(ids, keys, group=(group == "tv"))
-        for higher in ranked[: ranked.index(key)]:
-            v, t = self._row_query(higher, group)
-            with perf.phase("dedup"):
-                media, _ = self._fetch_media(v, t, limit, 1, excl)
-                excl.ids |= {int(m.get("id") or 0) for m in media}
-                if excl.group:
-                    excl.keys |= row_grouping.keys_for(media)
+        # One franchise-key cache flush for the whole walk (see row_grouping.batch).
+        with row_grouping.batch():
+            for higher in ranked[: ranked.index(key)]:
+                v, t = self._row_query(higher, group)
+                with perf.phase("dedup"):
+                    media, _ = self._fetch_media(v, t, limit, 1, excl)
+                    excl.ids |= {int(m.get("id") or 0) for m in media}
+                    if excl.group:
+                        excl.keys |= row_grouping.keys_for(media)
         return excl
 
     @staticmethod
